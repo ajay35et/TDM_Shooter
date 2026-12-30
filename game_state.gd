@@ -1,3 +1,7 @@
+const APP_VERSION_CODE: int = 1
+const APP_VERSION_NAME: String = "1.0.1"
+const UPDATE_MANIFEST_URL: String = "https://raw.githubusercontent.com/ajay35et/TDM_Shooter/main/version.json"
+
 extends Node
 
 const SAVE_PATH = "user://tdm_save.cfg"
