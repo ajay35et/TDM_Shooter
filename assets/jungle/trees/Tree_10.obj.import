@@ -1,0 +1,25 @@
+[remap]
+
+importer="wavefront_obj"
+importer_version=1
+type="Mesh"
+uid="uid://bcy7ylv3eb1eu"
+path="res://.godot/imported/Tree_10.obj-2a396e8c65433b04a160f098c480ef44.mesh"
+
+[deps]
+
+files=["res://.godot/imported/Tree_10.obj-2a396e8c65433b04a160f098c480ef44.mesh"]
+
+source_file="res://assets/jungle/trees/Tree_10.obj"
+dest_files=["res://.godot/imported/Tree_10.obj-2a396e8c65433b04a160f098c480ef44.mesh", "res://.godot/imported/Tree_10.obj-2a396e8c65433b04a160f098c480ef44.mesh"]
+
+[params]
+
+generate_tangents=true
+generate_lods=true
+generate_shadow_mesh=true
+generate_lightmap_uv2=false
+generate_lightmap_uv2_texel_size=0.2
+scale_mesh=Vector3(1, 1, 1)
+offset_mesh=Vector3(0, 0, 0)
+force_disable_mesh_compression=false
