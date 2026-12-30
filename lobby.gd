@@ -41,6 +41,17 @@ var server_state: String = "offline"
 var dot_timer: float = 0.0
 var dot_count: int = 1
 
+# --- In-App Update System Variables ---
+var update_http: HTTPRequest
+var apk_http: HTTPRequest
+var update_card: Panel
+var update_icon_btn: Button
+var download_progress_bar: ProgressBar
+var download_status_lbl: Label
+var is_downloading_apk: bool = false
+var _latest_apk_url: String = ""
+const DOWNLOADED_APK_PATH: String = "user://tdm_game_update.apk"
+
 func _bind_mobile_keyboard(field: LineEdit) -> void:
 	if not field:
 		return
@@ -150,6 +161,7 @@ func _ready():
 	)
 
 	update_lobby_players_view()
+	setup_update_system()
 
 func create_blur_overlay() -> ColorRect:
 	var rect = ColorRect.new()
@@ -184,7 +196,200 @@ func sync_lobby_blur():
 	if players_panel and players_panel.visible:
 		any_panel_open = true
 		players_panel.move_to_front()
+	if update_card and update_card.visible:
+		any_panel_open = true
+		blur_overlay.move_to_front()
+		update_card.move_to_front()
 	blur_overlay.visible = any_panel_open
+
+# --- IN-APP UPDATE SYSTEM ---
+func setup_update_system():
+	if not canvas:
+		return
+
+	update_icon_btn = Button.new()
+	update_icon_btn.name = "UpdateIconBtn"
+	update_icon_btn.text = "⬇ UPDATE"
+	update_icon_btn.visible = false
+	update_icon_btn.set_anchors_preset(Control.PRESET_TOP_RIGHT)
+	update_icon_btn.offset_left = -140
+	update_icon_btn.offset_right = -20
+	update_icon_btn.offset_top = 74
+	update_icon_btn.offset_bottom = 114
+	update_icon_btn.z_index = 20
+	update_icon_btn.pressed.connect(func():
+		play_click()
+		open_update_popup()
+	)
+	canvas.add_child(update_icon_btn)
+
+	update_card = Panel.new()
+	update_card.name = "UpdateCardPopup"
+	update_card.visible = false
+	update_card.set_anchors_preset(Control.PRESET_CENTER)
+	update_card.offset_left = -220
+	update_card.offset_right = 220
+	update_card.offset_top = -150
+	update_card.offset_bottom = 150
+	update_card.z_index = 50
+	canvas.add_child(update_card)
+
+	var title_lbl = Label.new()
+	title_lbl.name = "TitleLabel"
+	title_lbl.text = "New Update"
+	title_lbl.position = Vector2(20, 18)
+	title_lbl.size = Vector2(400, 36)
+	title_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title_lbl.add_theme_font_size_override("font_size", 26)
+	update_card.add_child(title_lbl)
+
+	var info_lbl = Label.new()
+	info_lbl.name = "InfoLabel"
+	info_lbl.text = ""
+	info_lbl.position = Vector2(24, 62)
+	info_lbl.size = Vector2(392, 105)
+	info_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	info_lbl.vertical_alignment = VERTICAL_ALIGNMENT_TOP
+	info_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	info_lbl.add_theme_font_size_override("font_size", 18)
+	update_card.add_child(info_lbl)
+
+	download_progress_bar = ProgressBar.new()
+	download_progress_bar.min_value = 0
+	download_progress_bar.max_value = 100
+	download_progress_bar.value = 0
+	download_progress_bar.visible = false
+	download_progress_bar.position = Vector2(36, 174)
+	download_progress_bar.size = Vector2(368, 22)
+	update_card.add_child(download_progress_bar)
+
+	download_status_lbl = Label.new()
+	download_status_lbl.visible = false
+	download_status_lbl.position = Vector2(36, 198)
+	download_status_lbl.size = Vector2(368, 22)
+	download_status_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	download_status_lbl.add_theme_font_size_override("font_size", 15)
+	update_card.add_child(download_status_lbl)
+
+	var later_btn = Button.new()
+	later_btn.text = "Later"
+	later_btn.position = Vector2(36, 232)
+	later_btn.size = Vector2(170, 48)
+	later_btn.pressed.connect(func():
+		play_click()
+		close_update_popup(true)
+	)
+	update_card.add_child(later_btn)
+
+	var download_btn = Button.new()
+	download_btn.text = "Download Now"
+	download_btn.position = Vector2(234, 232)
+	download_btn.size = Vector2(170, 48)
+	download_btn.pressed.connect(func():
+		play_click()
+		_start_in_app_apk_download()
+	)
+	update_card.add_child(download_btn)
+
+	update_http = HTTPRequest.new()
+	add_child(update_http)
+	update_http.request_completed.connect(_on_update_check_completed)
+	update_http.request(GameState.UPDATE_MANIFEST_URL)
+
+func open_update_popup():
+	if not update_card:
+		return
+	update_card.visible = true
+	sync_lobby_blur()
+
+func close_update_popup(show_icon_after: bool):
+	if update_card:
+		update_card.visible = false
+	sync_lobby_blur()
+	if update_icon_btn and show_icon_after:
+		update_icon_btn.visible = true
+		update_icon_btn.move_to_front()
+
+func _on_update_check_completed(result: int, response_code: int, _headers: PackedStringArray, body: PackedStringArray):
+	if result != HTTPRequest.RESULT_SUCCESS or response_code < 200 or response_code >= 300:
+		return
+	var json := JSON.new()
+	if json.parse(body.get_string_from_utf8()) != OK:
+		return
+	if typeof(json.data) != TYPE_DICTIONARY:
+		return
+
+	var data: Dictionary = json.data
+	var remote_code: int = int(data.get("version_code", 0))
+	var remote_name: String = str(data.get("version_name", ""))
+	var info_text: String = str(data.get("info", "A new version is available."))
+	var apk_url: String = str(data.get("apk_url", ""))
+
+	if remote_code > GameState.APP_VERSION_CODE and apk_url != "":
+		_latest_apk_url = apk_url
+		var title_lbl := update_card.get_node_or_null("TitleLabel") as Label
+		var info_lbl := update_card.get_node_or_null("InfoLabel") as Label
+		if title_lbl:
+			title_lbl.text = "New Update" + (" (" + remote_name + ")" if remote_name != "" else "")
+		if info_lbl:
+			info_lbl.text = info_text
+		open_update_popup()
+
+func _start_in_app_apk_download():
+	if _latest_apk_url == "" or is_downloading_apk:
+		return
+	is_downloading_apk = true
+	if download_progress_bar:
+		download_progress_bar.visible = true
+		download_progress_bar.value = 0
+	if download_status_lbl:
+		download_status_lbl.visible = true
+		download_status_lbl.text = "Downloading update... 0%"
+
+	if not apk_http:
+		apk_http = HTTPRequest.new()
+		add_child(apk_http)
+		apk_http.request_completed.connect(_on_apk_download_completed)
+
+	apk_http.download_file = DOWNLOADED_APK_PATH
+	var err := apk_http.request(_latest_apk_url)
+	if err != OK:
+		is_downloading_apk = false
+		if download_status_lbl:
+			download_status_lbl.text = "Download failed to start."
+
+func _process_apk_download_ui():
+	if not is_downloading_apk or not apk_http:
+		return
+	var total := apk_http.get_body_size()
+	var current := apk_http.get_downloaded_bytes()
+	if total > 0 and download_progress_bar:
+		var pct := clamp((float(current) / float(total)) * 100.0, 0.0, 100.0)
+		download_progress_bar.value = pct
+		if download_status_lbl:
+			download_status_lbl.text = "Downloading... %d%% (%.1f / %.1f MB)" % [
+				int(pct),
+				current / 1048576.0,
+				total / 1048576.0
+			]
+	elif download_status_lbl:
+		download_status_lbl.text = "Downloading... %.1f MB" % (current / 1048576.0)
+
+func _on_apk_download_completed(result: int, response_code: int, _headers: PackedStringArray, _body: PackedStringArray):
+	is_downloading_apk = false
+	if result != HTTPRequest.RESULT_SUCCESS or response_code < 200 or response_code >= 300:
+		if download_status_lbl:
+			download_status_lbl.text = "Download failed (Code %d)" % response_code
+		return
+
+	if download_progress_bar:
+		download_progress_bar.value = 100
+	if download_status_lbl:
+		download_status_lbl.text = "Download complete! Opening installer..."
+
+	var abs_path := ProjectSettings.globalize_path(DOWNLOADED_APK_PATH)
+	if OS.has_feature("android"):
+		OS.shell_open("file://" + abs_path)
 
 func build_jungle_map_button():
 	var existing = map_popup.get_node_or_null("JungleBtn")
@@ -631,6 +836,9 @@ func _process(delta):
 			dot_timer = 0.0
 			dot_count = (dot_count % 4) + 1
 			update_server_status_visual()
+
+	if is_downloading_apk:
+		_process_apk_download_ui()
 
 func build_lobby_character():
 	var char_path = "res://assets/thief/scene.gltf"
