@@ -1,8 +1,8 @@
+extends Node
+
 const APP_VERSION_CODE: int = 1
 const APP_VERSION_NAME: String = "1.0.1"
 const UPDATE_MANIFEST_URL: String = "https://raw.githubusercontent.com/ajay35et/TDM_Shooter/main/version.json"
-
-extends Node
 
 const SAVE_PATH = "user://tdm_save.cfg"
 const PORT = 7777
@@ -25,6 +25,7 @@ var kills_to_win: int = 10
 var match_time_limit: float = 300.0
 var graphics_quality: int = 0
 var master_volume: float = 0.8
+var music_volume: float = 0.40
 
 var hud_positions = {
 	"FireBtn": Vector2(1130, 550),
@@ -255,6 +256,7 @@ func save_settings():
 	var cfg = ConfigFile.new()
 	cfg.set_value("profile", "name", player_name)
 	cfg.set_value("audio", "volume", master_volume)
+	cfg.set_value("audio", "music_volume", music_volume)
 	cfg.set_value("gfx", "quality", graphics_quality)
 	for key in hud_positions.keys():
 		cfg.set_value("hud", key, hud_positions[key])
@@ -266,6 +268,7 @@ func load_settings():
 		return
 	player_name = cfg.get_value("profile", "name", "Player")
 	master_volume = cfg.get_value("audio", "volume", 0.8)
+	music_volume = cfg.get_value("audio", "music_volume", 0.40)
 	graphics_quality = cfg.get_value("gfx", "quality", 0)
 	for key in hud_positions.keys():
 		hud_positions[key] = cfg.get_value("hud", key, hud_positions[key])
@@ -322,24 +325,20 @@ func restore_previous_team_code() -> String:
 func join_game_by_code(code: String) -> String:
 	var clean_code = code.strip_edges().to_upper()
 
-	# Bina code ke JOIN -> Online public lobby mein jao
 	if clean_code == "":
 		if ws and ws_connected:
 			_send_ws({"type": "quick_join", "name": player_name})
 			return "Joining ONLINE lobby..."
 		return "Online server waking up... please wait"
 
-	# Dot wala IP hai to direct LAN connect
 	if "." in clean_code:
 		connect_to_host_ip(clean_code)
 		return "Connecting to " + clean_code + "..."
 
-	# Code daala hai + online ready -> Internet room join
 	if ws and ws_connected:
 		_send_ws({"type": "join", "code": clean_code, "name": player_name})
 		return "Joining online: " + clean_code + "..."
 
-	# Warna LAN UDP broadcast
 	stop_discovery()
 	search_code = clean_code
 	search_timer = 0.0
