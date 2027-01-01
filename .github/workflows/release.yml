@@ -61,13 +61,23 @@ jobs:
           export/android/android_sdk_path = "${SDK_DIR}"
           EOF
 
-          PKG="com.krinzy.tdm1v1shooter"
+          PKG="${ANDROID_PACKAGE_NAME}"
           if [ -f "export_presets.cfg" ]; then
-            if grep -q 'package/unique_name=' export_presets.cfg; then
-              sed -i "s|package/unique_name=\"[^\"]*\"|package/unique_name=\"${PKG}\"|g" export_presets.cfg
-            else
-              printf '\npackage/unique_name="%s"\n' "$PKG" >> export_presets.cfg
-            fi
+            awk -v pkg="$PKG" '
+              BEGIN { found = 0 }
+              /^package\/unique_name=/ {
+                print "package/unique_name=\"" pkg "\""
+                found = 1
+                next
+              }
+              { print }
+              END {
+                if (!found) {
+                  print ""
+                  print "package/unique_name=\"" pkg "\""
+                }
+              }
+            ' export_presets.cfg > export_presets.cfg.tmp && mv export_presets.cfg.tmp export_presets.cfg
           else
             cat <<EOF > export_presets.cfg
           [preset.0]
@@ -136,7 +146,7 @@ jobs:
 
           OLD_CODE=0
           if [ -f "version.json" ]; then
-            PARSED_CODE=$(sed -n 's/.*"version_code"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' version.json | head -n 1)
+            PARSED_CODE=$(awk -F':' '/"version_code"/ { gsub(/[^0-9]/, "", $2); if ($2 != "") { print $2; exit } }' version.json)
             if [ -n "$PARSED_CODE" ]; then
               OLD_CODE="$PARSED_CODE"
             fi
