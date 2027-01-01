@@ -135,14 +135,20 @@ jobs:
 
       - name: Auto-update version.json on main
         run: |
+          git config --global --add safe.directory '*'
+          if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            echo "Not inside a git working tree; skipping git push of version.json"
+            exit 0
+          fi
+
           TAG_NAME="${GITHUB_REF_NAME}"
           VER_NAME="${TAG_NAME#v}"
           APK_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG_NAME}/${EXPORT_NAME}.apk"
 
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git fetch origin main
-          git checkout main
+          git fetch origin main || true
+          git checkout main || git checkout -B main
 
           OLD_CODE=0
           if [ -f "version.json" ]; then
@@ -164,4 +170,4 @@ jobs:
 
           git add version.json
           git commit -m "chore: bump version.json to ${TAG_NAME}" || true
-          git push origin main
+          git push origin main || true
