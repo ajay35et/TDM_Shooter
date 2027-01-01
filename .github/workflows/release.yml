@@ -19,14 +19,15 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Fix Godot export template path for GitHub Actions
+      - name: Fix Godot export template path
         run: |
           mkdir -p "$HOME/.local/share/godot/export_templates"
           if [ -d "/root/.local/share/godot/export_templates" ] && [ "$HOME" != "/root" ]; then
             cp -r /root/.local/share/godot/export_templates/* "$HOME/.local/share/godot/export_templates/"
           fi
-          ls -la "$HOME/.local/share/godot/export_templates/"
 
       - name: Setup Android SDK build-tools
         run: |
@@ -51,9 +52,6 @@ jobs:
           fi
           SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/lib/android-sdk}}"
 
-          echo "Detected JAVA_PATH=$JAVA_PATH"
-          echo "Detected ANDROID_SDK_ROOT=$SDK_DIR"
-
           mkdir -p "$HOME/.config/godot"
           cat <<EOF > "$HOME/.config/godot/editor_settings-4.8.tres"
           [gd_resource type="EditorSettings" format=3]
@@ -64,21 +62,20 @@ jobs:
           EOF
 
           python3 - <<'PY'
-from pathlib import Path
-import re
+          from pathlib import Path
+          import re
 
-pkg = "com.krinzy.tdm1v1shooter"
-p = Path("export_presets.cfg")
-
-if p.exists():
-    txt = p.read_text(encoding="utf-8")
-    if 'package/unique_name=' in txt:
-        txt = re.sub(r'package/unique_name="[^"]*"', f'package/unique_name="{pkg}"', txt)
-    else:
-        txt += f'\npackage/unique_name="{pkg}"\n'
-    p.write_text(txt, encoding="utf-8")
-else:
-    preset_content = f'''[preset.0]
+          pkg = "com.krinzy.tdm1v1shooter"
+          p = Path("export_presets.cfg")
+          if p.exists():
+              txt = p.read_text(encoding="utf-8")
+              if 'package/unique_name=' in txt:
+                  txt = re.sub(r'package/unique_name="[^"]*"', f'package/unique_name="{pkg}"', txt)
+              else:
+                  txt += f'\npackage/unique_name="{pkg}"\n'
+              p.write_text(txt, encoding="utf-8")
+          else:
+              p.write_text(f'''[preset.0]
 
 name="Android"
 platform="Android"
@@ -106,26 +103,21 @@ architectures/armeabi-v7a=false
 architectures/x86_64=false
 architectures/x86=false
 screen/orientation=4
-'''
-    p.write_text(preset_content, encoding="utf-8")
-PY
+''', encoding="utf-8")
+          PY
 
       - name: Import assets & textures (ETC2/ASTC)
-        run: |
-          godot --headless --import --quit
+        run: godot --headless --import --quit
 
       - name: Setup export directory
         run: mkdir -p build/android
 
       - name: Export Signed Release Android APK
         env:
-          GODOT_ANDROID_KEYSTORE_RELEASE_PATH: /root/.android/release.jks
           GODOT_ANDROID_KEYSTORE_RELEASE_USER: ${{ secrets.ANDROID_KEYSTORE_USER }}
           GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
-          KEYSTORE_FILE="$HOME/.android/release.jks"
-          [ -f "$KEYSTORE_FILE" ] || KEYSTORE_FILE="/root/.android/release.jks"
-          export GODOT_ANDROID_KEYSTORE_RELEASE_PATH="$KEYSTORE_FILE"
+          export GODOT_ANDROID_KEYSTORE_RELEASE_PATH="$HOME/.android/release.jks"
           godot --headless --export-release "Android" "build/android/${EXPORT_NAME}.apk"
 
       - name: Create GitHub Release & Upload APK
@@ -135,3 +127,39 @@ PY
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Auto-update version.json on main
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          VER_NAME="${TAG_NAME#v}"
+          APK_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG_NAME}/${EXPORT_NAME}.apk"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git checkout main
+
+          python3 - <<PY
+          import json
+          from pathlib import Path
+
+          p = Path("version.json")
+          old_code = 0
+          if p.exists():
+              try:
+                  old_code = int(json.loads(p.read_text(encoding="utf-8")).get("version_code", 0))
+              except Exception:
+                  old_code = 0
+
+          data = {
+              "version_code": old_code + 1,
+              "version_name": "${VER_NAME}",
+              "info": "Update ${VER_NAME} is now available with improvements and fixes.",
+              "apk_url": "${APK_URL}"
+          }
+          p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+          PY
+
+          git add version.json
+          git commit -m "chore: bump version.json to ${TAG_NAME}" || true
+          git push origin main
