@@ -14,8 +14,6 @@ extends Node3D
 @onready var iceburz_btn = $CanvasLayer/MapPopup/IceburzBtn
 @onready var close_map_btn = $CanvasLayer/MapPopup/CloseMapBtn
 
-var jungle_btn: Button
-
 var time_acc: float = 0.0
 var sfx_click: AudioStreamPlayer
 var profile_btn: Button
@@ -40,6 +38,15 @@ var server_status_label: Label
 var server_state: String = "offline"
 var dot_timer: float = 0.0
 var dot_count: int = 1
+
+# --- Startup Intro Video ---
+var intro_overlay: Control
+var intro_video: VideoStreamPlayer
+var _intro_tween: Tween
+var _intro_done: bool = false
+
+# --- Custom Map Selector ---
+var map_overlay: Control
 
 # --- In-App Update System Variables ---
 var update_http: HTTPRequest
@@ -66,8 +73,12 @@ func _bind_mobile_keyboard(field: LineEdit) -> void:
 		DisplayServer.virtual_keyboard_hide()
 	)
 
+func _format_map_label(map_id: String) -> String:
+	if map_id == "Warehouse":
+		return "TDM: CONTAINER"
+	return "TDM: " + map_id.to_upper()
+
 func _ready():
-	MusicManager.play_for_map("Lobby")
 	setup_click_sound()
 	setup_3d_lobby_background()
 	build_lobby_character()
@@ -75,7 +86,21 @@ func _ready():
 	build_info_button_and_panel()
 	build_refresh_button()
 	build_server_status_label()
-	build_jungle_map_button()
+	build_custom_map_selector()
+	play_startup_video_then_music()
+
+	if map_popup:
+		map_popup.visible = false
+
+	var green_main := Color(0.18, 0.80, 0.12)
+	var green_border := Color(0.06, 0.34, 0.04)
+	var blue_main := Color(0.08, 0.62, 0.96)
+	var blue_border := Color(0.03, 0.25, 0.45)
+
+	GameState.apply_glossy_button_style(start_btn, green_main, green_border, 16, 24)
+	GameState.apply_glossy_button_style(invite_btn, green_main, green_border, 14, 18)
+	GameState.apply_glossy_button_style(join_btn, blue_main, blue_border, 14, 18)
+	GameState.apply_glossy_button_style(map_btn, blue_main, blue_border, 14, 17)
 
 	GameState.status_changed.connect(func(msg):
 		net_status.text = msg
@@ -101,7 +126,7 @@ func _ready():
 		join_ip.placeholder_text = "Enter TEAMCODE (e.g. 152021A)"
 		_bind_mobile_keyboard(join_ip)
 	net_status.text = "Click TEAMCODE to create lobby"
-	map_btn.text = "MAP: TDM " + GameState.selected_map.to_upper()
+	map_btn.text = _format_map_label(GameState.selected_map)
 
 	if GameState.has_method("check_and_wake_server"):
 		server_state = "waking"
@@ -128,40 +153,99 @@ func _ready():
 	)
 	map_btn.pressed.connect(func():
 		play_click()
-		map_popup.visible = true
-	)
-	close_map_btn.pressed.connect(func():
-		play_click()
-		map_popup.visible = false
-	)
-	wh_btn.pressed.connect(func():
-		play_click()
-		GameState.selected_map = "Warehouse"
-		map_btn.text = "MAP: TDM WAREHOUSE"
-		map_popup.visible = false
-	)
-	ruin_btn.pressed.connect(func():
-		play_click()
-		GameState.selected_map = "Ruin"
-		map_btn.text = "MAP: TDM RUIN"
-		map_popup.visible = false
-	)
-	iceburz_btn.pressed.connect(func():
-		play_click()
-		GameState.selected_map = "Iceburz"
-		map_btn.text = "MAP: TDM ICEBURZ"
-		map_popup.visible = false
+		open_map_selector()
 	)
 	start_btn.pressed.connect(func():
 		play_click()
 		DisplayServer.virtual_keyboard_hide()
-		MusicManager.stop_music()
-		await get_tree().create_timer(0.12).timeout
+		_cancel_intro_and_stop_music()
+		await get_tree().create_timer(0.08).timeout
 		GameState.start_lan_match()
 	)
 
 	update_lobby_players_view()
 	setup_update_system()
+
+func _cancel_intro_and_stop_music() -> void:
+	_intro_done = true
+	if _intro_tween and _intro_tween.is_valid():
+		_intro_tween.kill()
+		_intro_tween = null
+	if intro_video:
+		intro_video.stop()
+	if intro_overlay:
+		intro_overlay.queue_free()
+		intro_overlay = null
+		intro_video = null
+	GameState.stop_lobby_music_safe()
+
+# --- STARTUP VIDEO (.ogv) + CROSSFADE TO LOBBY MUSIC ---
+func play_startup_video_then_music() -> void:
+	var vid_path: String = "res://assets/starting.ogv"
+	if not ResourceLoader.exists(vid_path):
+		push_warning("Startup intro video not found at res://assets/starting.ogv (Godot 4 Android requires .ogv, not .mp4)")
+		MusicManager.play_for_map("Lobby")
+		return
+
+	var stream = load(vid_path)
+	if stream == null:
+		push_warning("Failed to load res://assets/starting.ogv")
+		MusicManager.play_for_map("Lobby")
+		return
+
+	intro_overlay = Control.new()
+	intro_overlay.name = "IntroVideoOverlay"
+	intro_overlay.set_anchors_preset(Control.PRESET_FULL_RECT)
+	intro_overlay.z_index = 100
+	canvas.add_child(intro_overlay)
+
+	var bg := ColorRect.new()
+	bg.set_anchors_preset(Control.PRESET_FULL_RECT)
+	bg.color = Color(0, 0, 0, 1)
+	intro_overlay.add_child(bg)
+
+	intro_video = VideoStreamPlayer.new()
+	intro_video.set_anchors_preset(Control.PRESET_FULL_RECT)
+	intro_video.expand = true
+	intro_video.volume_db = 0.0
+	intro_video.stream = stream
+	intro_overlay.add_child(intro_video)
+
+	intro_video.finished.connect(_finish_intro_with_crossfade)
+	intro_video.gui_input.connect(func(event: InputEvent):
+		if (event is InputEventMouseButton or event is InputEventScreenTouch) and event.pressed:
+			_finish_intro_with_crossfade()
+	)
+	intro_video.play()
+
+func _finish_intro_with_crossfade() -> void:
+	if _intro_done:
+		return
+	_intro_done = true
+
+	var target_vol: float = MusicManager.music_volume
+	MusicManager.set_music_volume(0.0)
+	MusicManager.play_for_map("Lobby")
+
+	_intro_tween = create_tween()
+	_intro_tween.set_parallel(true)
+	_intro_tween.tween_method(func(v: float): MusicManager.set_music_volume(v), 0.0, target_vol, 1.2)
+	if intro_overlay:
+		_intro_tween.tween_property(intro_overlay, "modulate:a", 0.0, 1.0)
+	if intro_video and intro_video.is_playing():
+		_intro_tween.tween_property(intro_video, "volume_db", -40.0, 0.9)
+
+	_intro_tween.chain().tween_callback(func():
+		if intro_overlay:
+			intro_overlay.queue_free()
+			intro_overlay = null
+			intro_video = null
+	)
+
+func _exit_tree() -> void:
+	if _intro_tween and _intro_tween.is_valid():
+		_intro_tween.kill()
+		_intro_tween = null
 
 func create_blur_overlay() -> ColorRect:
 	var rect = ColorRect.new()
@@ -202,6 +286,151 @@ func sync_lobby_blur():
 		update_card.move_to_front()
 	blur_overlay.visible = any_panel_open
 
+# --- CUSTOM MAP SELECTOR ---
+func build_custom_map_selector():
+	map_overlay = Control.new()
+	map_overlay.name = "CustomMapOverlay"
+	map_overlay.visible = false
+	map_overlay.set_anchors_preset(Control.PRESET_FULL_RECT)
+	map_overlay.z_index = 40
+	canvas.add_child(map_overlay)
+
+	var dim_bg = ColorRect.new()
+	dim_bg.set_anchors_preset(Control.PRESET_FULL_RECT)
+	dim_bg.color = Color(0, 0, 0, 0.72)
+	dim_bg.mouse_filter = Control.MOUSE_FILTER_STOP
+	dim_bg.gui_input.connect(func(event: InputEvent):
+		if (event is InputEventMouseButton or event is InputEventScreenTouch) and event.pressed:
+			close_map_selector()
+	)
+	map_overlay.add_child(dim_bg)
+
+	var center_vbox = VBoxContainer.new()
+	center_vbox.set_anchors_preset(Control.PRESET_CENTER)
+	center_vbox.offset_left = -460
+	center_vbox.offset_right = 460
+	center_vbox.offset_top = -180
+	center_vbox.offset_bottom = 180
+	center_vbox.add_theme_constant_override("separation", 32)
+	center_vbox.alignment = BoxContainer.ALIGNMENT_CENTER
+	map_overlay.add_child(center_vbox)
+
+	var cards_hbox = HBoxContainer.new()
+	cards_hbox.add_theme_constant_override("separation", 24)
+	cards_hbox.alignment = BoxContainer.ALIGNMENT_CENTER
+	center_vbox.add_child(cards_hbox)
+
+	var maps_data = [
+		{"label": "CONTAINER", "game_map": "Warehouse", "img": "res://assets/container.png"},
+		{"label": "ICEBURZ",   "game_map": "Iceburz",   "img": "res://assets/iceburz.png"},
+		{"label": "RUIN",      "game_map": "Ruin",      "img": "res://assets/ruin.png"},
+		{"label": "JUNGLE",    "game_map": "Jungle",    "img": "res://assets/jungle.png"}
+	]
+
+	for m in maps_data:
+		var card_btn = _create_map_card(m["label"], m["game_map"], m["img"])
+		cards_hbox.add_child(card_btn)
+
+	var close_btn = Button.new()
+	close_btn.text = "CLOSE"
+	close_btn.custom_minimum_size = Vector2(220, 62)
+	close_btn.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	GameState.apply_glossy_button_style(close_btn, Color(0.95, 0.12, 0.25), Color(0.45, 0.04, 0.10), 14, 28)
+	close_btn.pressed.connect(func():
+		play_click()
+		close_map_selector()
+	)
+	center_vbox.add_child(close_btn)
+
+func _create_map_card(label_text: String, map_id: String, img_path: String) -> Control:
+	var holder = VBoxContainer.new()
+	holder.custom_minimum_size = Vector2(200, 240)
+	holder.alignment = BoxContainer.ALIGNMENT_CENTER
+
+	var wrapper = Button.new()
+	wrapper.flat = true
+	wrapper.custom_minimum_size = Vector2(200, 240)
+	wrapper.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	wrapper.pressed.connect(func():
+		play_click()
+		GameState.selected_map = map_id
+		map_btn.text = _format_map_label(map_id)
+		close_map_selector()
+	)
+
+	var card_img_panel = Panel.new()
+	card_img_panel.size = Vector2(200, 190)
+	card_img_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var p_style = StyleBoxFlat.new()
+	p_style.bg_color = Color(0.15, 0.18, 0.22)
+	p_style.corner_radius_top_left = 16
+	p_style.corner_radius_top_right = 16
+	p_style.corner_radius_bottom_left = 16
+	p_style.corner_radius_bottom_right = 16
+	card_img_panel.add_theme_stylebox_override("panel", p_style)
+	wrapper.add_child(card_img_panel)
+
+	var tex_rect = TextureRect.new()
+	tex_rect.size = Vector2(200, 190)
+	tex_rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	tex_rect.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
+	tex_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var tex_path: String = img_path
+	if not ResourceLoader.exists(tex_path):
+		var fname: String = img_path.get_file()
+		var base: String = fname.get_basename()
+		var candidates: Array[String] = [
+			"res://assets/maps/" + fname,
+			"res://assets/" + base + ".jpg",
+			"res://assets/maps/" + base + ".jpg"
+		]
+		for c in candidates:
+			if ResourceLoader.exists(c):
+				tex_path = c
+				break
+	if ResourceLoader.exists(tex_path):
+		tex_rect.texture = load(tex_path)
+	card_img_panel.add_child(tex_rect)
+
+	var badge = Panel.new()
+	badge.position = Vector2(25, 196)
+	badge.size = Vector2(150, 38)
+	badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var b_style = StyleBoxFlat.new()
+	b_style.bg_color = Color(0.12, 0.72, 0.28)
+	b_style.border_color = Color(0.05, 0.32, 0.08)
+	b_style.border_width_bottom = 3
+	b_style.corner_radius_top_left = 8
+	b_style.corner_radius_top_right = 8
+	b_style.corner_radius_bottom_left = 8
+	b_style.corner_radius_bottom_right = 8
+	badge.add_theme_stylebox_override("panel", b_style)
+	wrapper.add_child(badge)
+
+	var lbl = Label.new()
+	lbl.text = label_text
+	lbl.size = Vector2(150, 38)
+	lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	lbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	lbl.add_theme_font_size_override("font_size", 20)
+	lbl.add_theme_color_override("font_color", Color(1, 1, 1))
+	lbl.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.9))
+	lbl.add_theme_constant_override("outline_size", 3)
+	lbl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	badge.add_child(lbl)
+
+	holder.add_child(wrapper)
+	return holder
+
+func open_map_selector():
+	if map_overlay:
+		map_overlay.visible = true
+		map_overlay.move_to_front()
+
+func close_map_selector():
+	if map_overlay:
+		map_overlay.visible = false
+
 # --- IN-APP UPDATE SYSTEM ---
 func setup_update_system():
 	if not canvas:
@@ -212,11 +441,12 @@ func setup_update_system():
 	update_icon_btn.text = "⬇ UPDATE"
 	update_icon_btn.visible = false
 	update_icon_btn.set_anchors_preset(Control.PRESET_TOP_RIGHT)
-	update_icon_btn.offset_left = -140
+	update_icon_btn.offset_left = -150
 	update_icon_btn.offset_right = -20
 	update_icon_btn.offset_top = 74
 	update_icon_btn.offset_bottom = 114
 	update_icon_btn.z_index = 20
+	GameState.apply_glossy_button_style(update_icon_btn, Color(0.18, 0.80, 0.12), Color(0.06, 0.34, 0.04), 10, 16)
 	update_icon_btn.pressed.connect(func():
 		play_click()
 		open_update_popup()
@@ -232,6 +462,7 @@ func setup_update_system():
 	update_card.offset_top = -150
 	update_card.offset_bottom = 150
 	update_card.z_index = 50
+	GameState.apply_settings_panel_style(update_card)
 	canvas.add_child(update_card)
 
 	var title_lbl = Label.new()
@@ -275,6 +506,7 @@ func setup_update_system():
 	later_btn.text = "Later"
 	later_btn.position = Vector2(36, 232)
 	later_btn.size = Vector2(170, 48)
+	GameState.apply_glossy_button_style(later_btn, Color(0.32, 0.36, 0.42), Color(0.14, 0.16, 0.20), 12, 18)
 	later_btn.pressed.connect(func():
 		play_click()
 		close_update_popup(true)
@@ -285,6 +517,7 @@ func setup_update_system():
 	download_btn.text = "Download Now"
 	download_btn.position = Vector2(234, 232)
 	download_btn.size = Vector2(170, 48)
+	GameState.apply_glossy_button_style(download_btn, Color(0.18, 0.80, 0.12), Color(0.06, 0.34, 0.04), 12, 18)
 	download_btn.pressed.connect(func():
 		play_click()
 		_start_in_app_apk_download()
@@ -310,7 +543,7 @@ func close_update_popup(show_icon_after: bool):
 		update_icon_btn.visible = true
 		update_icon_btn.move_to_front()
 
-func _on_update_check_completed(result: int, response_code: int, _headers: PackedStringArray, body: PackedStringArray):
+func _on_update_check_completed(result: int, response_code: int, _headers: PackedStringArray, body: PackedByteArray):
 	if result != HTTPRequest.RESULT_SUCCESS or response_code < 200 or response_code >= 300:
 		return
 	var json := JSON.new()
@@ -361,21 +594,21 @@ func _start_in_app_apk_download():
 func _process_apk_download_ui():
 	if not is_downloading_apk or not apk_http:
 		return
-	var total := apk_http.get_body_size()
-	var current := apk_http.get_downloaded_bytes()
+	var total: int = apk_http.get_body_size()
+	var current: int = apk_http.get_downloaded_bytes()
 	if total > 0 and download_progress_bar:
-		var pct := clamp((float(current) / float(total)) * 100.0, 0.0, 100.0)
+		var pct: float = clampf((float(current) / float(total)) * 100.0, 0.0, 100.0)
 		download_progress_bar.value = pct
 		if download_status_lbl:
 			download_status_lbl.text = "Downloading... %d%% (%.1f / %.1f MB)" % [
 				int(pct),
-				current / 1048576.0,
-				total / 1048576.0
+				float(current) / 1048576.0,
+				float(total) / 1048576.0
 			]
 	elif download_status_lbl:
-		download_status_lbl.text = "Downloading... %.1f MB" % (current / 1048576.0)
+		download_status_lbl.text = "Downloading... %.1f MB" % (float(current) / 1048576.0)
 
-func _on_apk_download_completed(result: int, response_code: int, _headers: PackedStringArray, _body: PackedStringArray):
+func _on_apk_download_completed(result: int, response_code: int, _headers: PackedStringArray, _body: PackedByteArray):
 	is_downloading_apk = false
 	if result != HTTPRequest.RESULT_SUCCESS or response_code < 200 or response_code >= 300:
 		if download_status_lbl:
@@ -390,32 +623,6 @@ func _on_apk_download_completed(result: int, response_code: int, _headers: Packe
 	var abs_path := ProjectSettings.globalize_path(DOWNLOADED_APK_PATH)
 	if OS.has_feature("android"):
 		OS.shell_open("file://" + abs_path)
-
-func build_jungle_map_button():
-	var existing = map_popup.get_node_or_null("JungleBtn")
-	if existing and existing is Button:
-		jungle_btn = existing
-	else:
-		jungle_btn = Button.new()
-		jungle_btn.name = "JungleBtn"
-		jungle_btn.text = "JUNGLE"
-		jungle_btn.size = iceburz_btn.size
-		jungle_btn.position = Vector2(
-			iceburz_btn.position.x,
-			iceburz_btn.position.y + iceburz_btn.size.y + 10
-		)
-		var needed_h = jungle_btn.position.y + jungle_btn.size.y + close_map_btn.size.y + 28
-		if map_popup.size.y < needed_h:
-			map_popup.size.y = needed_h
-		close_map_btn.position.y = jungle_btn.position.y + jungle_btn.size.y + 12
-		map_popup.add_child(jungle_btn)
-
-	jungle_btn.pressed.connect(func():
-		play_click()
-		GameState.selected_map = "Jungle"
-		map_btn.text = "MAP: TDM JUNGLE"
-		map_popup.visible = false
-	)
 
 func build_server_status_label():
 	server_status_label = Label.new()
@@ -458,19 +665,7 @@ func build_refresh_button():
 	refresh_code_btn = Button.new()
 	refresh_code_btn.text = "↻"
 	refresh_code_btn.size = Vector2(40, 40)
-	refresh_code_btn.add_theme_font_size_override("font_size", 22)
-
-	var style = StyleBoxFlat.new()
-	style.bg_color = Color(0.18, 0.22, 0.28, 0.9)
-	style.corner_radius_top_left = 20
-	style.corner_radius_top_right = 20
-	style.corner_radius_bottom_left = 20
-	style.corner_radius_bottom_right = 20
-	refresh_code_btn.add_theme_stylebox_override("normal", style)
-
-	var hover_style = style.duplicate()
-	hover_style.bg_color = Color(0.28, 0.34, 0.42, 1.0)
-	refresh_code_btn.add_theme_stylebox_override("hover", hover_style)
+	GameState.apply_glossy_button_style(refresh_code_btn, Color(0.18, 0.22, 0.28, 0.9), Color(0.08, 0.10, 0.14), 20, 22)
 
 	if invite_btn:
 		refresh_code_btn.position = Vector2(
@@ -515,6 +710,9 @@ func setup_3d_lobby_background():
 		return
 
 	var tex = load(bg_path)
+	if tex == null:
+		return
+
 	var bg_sprite = Sprite3D.new()
 	bg_sprite.name = "LobbyBG3D"
 	bg_sprite.texture = tex
@@ -532,9 +730,9 @@ func setup_3d_lobby_background():
 		var aspect = vp_size.x / max(vp_size.y, 1.0)
 		var visible_width = visible_height * aspect
 
-		var tex_size = tex.get_size()
-		var scale_x = visible_width / (tex_size.x * bg_sprite.pixel_size)
-		var scale_y = visible_height / (tex_size.y * bg_sprite.pixel_size)
+		var tex_size: Vector2 = tex.get_size()
+		var scale_x = visible_width / max(tex_size.x * bg_sprite.pixel_size, 0.0001)
+		var scale_y = visible_height / max(tex_size.y * bg_sprite.pixel_size, 0.0001)
 		var final_scale = max(scale_x, scale_y) * 1.08
 		bg_sprite.scale = Vector3(final_scale, final_scale, 1.0)
 
@@ -546,14 +744,7 @@ func build_info_button_and_panel():
 	info_btn.visible = false
 	info_btn.position = Vector2(950, 20)
 	info_btn.size = Vector2(46, 44)
-	info_btn.add_theme_font_size_override("font_size", 24)
-	var style = StyleBoxFlat.new()
-	style.bg_color = Color(0.12, 0.58, 0.95)
-	style.corner_radius_top_left = 22
-	style.corner_radius_top_right = 22
-	style.corner_radius_bottom_left = 22
-	style.corner_radius_bottom_right = 22
-	info_btn.add_theme_stylebox_override("normal", style)
+	GameState.apply_glossy_button_style(info_btn, Color(0.12, 0.58, 0.95), Color(0.05, 0.25, 0.45), 22, 24)
 	info_btn.pressed.connect(func():
 		play_click()
 		players_panel.visible = not players_panel.visible
@@ -567,6 +758,7 @@ func build_info_button_and_panel():
 	players_panel.visible = false
 	players_panel.position = Vector2(420, 160)
 	players_panel.size = Vector2(440, 300)
+	GameState.apply_settings_panel_style(players_panel)
 	canvas.add_child(players_panel)
 
 	var title = Label.new()
@@ -586,6 +778,7 @@ func build_info_button_and_panel():
 	close_btn.text = "CLOSE"
 	close_btn.position = Vector2(140, 246)
 	close_btn.size = Vector2(160, 38)
+	GameState.apply_glossy_button_style(close_btn, Color(0.95, 0.12, 0.25), Color(0.45, 0.04, 0.10), 10, 18)
 	close_btn.pressed.connect(func():
 		play_click()
 		players_panel.visible = false
@@ -683,6 +876,7 @@ func build_profile_and_settings_ui():
 	profile_btn.text = "👤 " + GameState.player_name
 	profile_btn.position = Vector2(1010, 20)
 	profile_btn.size = Vector2(240, 44)
+	GameState.apply_glossy_button_style(profile_btn, Color(0.14, 0.52, 0.90), Color(0.05, 0.22, 0.42), 12, 18)
 	profile_btn.pressed.connect(func():
 		play_click()
 		profile_panel.visible = not profile_panel.visible
@@ -696,6 +890,7 @@ func build_profile_and_settings_ui():
 	profile_panel.visible = false
 	profile_panel.position = Vector2(440, 180)
 	profile_panel.size = Vector2(400, 280)
+	GameState.apply_settings_panel_style(profile_panel)
 	canvas.add_child(profile_panel)
 
 	var p_title = Label.new()
@@ -717,6 +912,7 @@ func build_profile_and_settings_ui():
 	save_name_btn.text = "SAVE NAME"
 	save_name_btn.position = Vector2(40, 120)
 	save_name_btn.size = Vector2(320, 42)
+	GameState.apply_glossy_button_style(save_name_btn, Color(0.18, 0.80, 0.12), Color(0.06, 0.34, 0.04), 12, 18)
 	save_name_btn.pressed.connect(func():
 		play_click()
 		DisplayServer.virtual_keyboard_hide()
@@ -733,6 +929,7 @@ func build_profile_and_settings_ui():
 	open_set_btn.text = "OPEN SETTINGS"
 	open_set_btn.position = Vector2(40, 175)
 	open_set_btn.size = Vector2(320, 42)
+	GameState.apply_glossy_button_style(open_set_btn, Color(0.08, 0.62, 0.96), Color(0.03, 0.25, 0.45), 12, 18)
 	open_set_btn.pressed.connect(func():
 		play_click()
 		DisplayServer.virtual_keyboard_hide()
@@ -746,6 +943,7 @@ func build_profile_and_settings_ui():
 	close_p_btn.text = "CLOSE"
 	close_p_btn.position = Vector2(120, 228)
 	close_p_btn.size = Vector2(160, 36)
+	GameState.apply_glossy_button_style(close_p_btn, Color(0.95, 0.12, 0.25), Color(0.45, 0.04, 0.10), 10, 16)
 	close_p_btn.pressed.connect(func():
 		play_click()
 		DisplayServer.virtual_keyboard_hide()
@@ -758,6 +956,7 @@ func build_profile_and_settings_ui():
 	settings_panel.visible = false
 	settings_panel.position = Vector2(440, 150)
 	settings_panel.size = Vector2(400, 355)
+	GameState.apply_settings_panel_style(settings_panel)
 	canvas.add_child(settings_panel)
 
 	var gfx_names = ["LOW", "MEDIUM", "HIGH"]
@@ -765,6 +964,7 @@ func build_profile_and_settings_ui():
 	gfx_btn.text = "GRAPHICS: " + gfx_names[GameState.graphics_quality]
 	gfx_btn.position = Vector2(40, 24)
 	gfx_btn.size = Vector2(320, 42)
+	GameState.apply_glossy_button_style(gfx_btn, Color(0.08, 0.62, 0.96), Color(0.03, 0.25, 0.45), 12, 18)
 	gfx_btn.pressed.connect(func():
 		play_click()
 		GameState.graphics_quality = (GameState.graphics_quality + 1) % 3
@@ -814,6 +1014,7 @@ func build_profile_and_settings_ui():
 	close_s_btn.text = "CLOSE SETTINGS"
 	close_s_btn.position = Vector2(100, 275)
 	close_s_btn.size = Vector2(200, 42)
+	GameState.apply_glossy_button_style(close_s_btn, Color(0.95, 0.12, 0.25), Color(0.45, 0.04, 0.10), 12, 18)
 	close_s_btn.pressed.connect(func():
 		play_click()
 		settings_panel.visible = false
