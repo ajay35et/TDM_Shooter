@@ -61,12 +61,13 @@ jobs:
           export/android/android_sdk_path = "${SDK_DIR}"
           EOF
 
-          python3 - <<'PY'
+          python3 - <<'EOF'
           from pathlib import Path
           import re
 
           pkg = "com.krinzy.tdm1v1shooter"
           p = Path("export_presets.cfg")
+
           if p.exists():
               txt = p.read_text(encoding="utf-8")
               if 'package/unique_name=' in txt:
@@ -75,36 +76,39 @@ jobs:
                   txt += f'\npackage/unique_name="{pkg}"\n'
               p.write_text(txt, encoding="utf-8")
           else:
-              p.write_text(f'''[preset.0]
-
-name="Android"
-platform="Android"
-runnable=true
-dedicated_server=false
-custom_features=""
-export_filter="all_resources"
-include_filter=""
-exclude_filter=""
-export_path=""
-encryption_include_filters=""
-encryption_exclude_filters=""
-encrypt_pck=false
-encrypt_directory=false
-
-[preset.0.options]
-
-custom_template/debug=""
-custom_template/release=""
-gradle_build/use_gradle_build=false
-package/unique_name="{pkg}"
-package/name="TDM 1v1 Shooter"
-architectures/arm64-v8a=true
-architectures/armeabi-v7a=false
-architectures/x86_64=false
-architectures/x86=false
-screen/orientation=4
-''', encoding="utf-8")
-          PY
+              lines = [
+                  '[preset.0]',
+                  '',
+                  'name="Android"',
+                  'platform="Android"',
+                  'runnable=true',
+                  'dedicated_server=false',
+                  'custom_features=""',
+                  'export_filter="all_resources"',
+                  'include_filter=""',
+                  'exclude_filter=""',
+                  'export_path=""',
+                  'encryption_include_filters=""',
+                  'encryption_exclude_filters=""',
+                  'encrypt_pck=false',
+                  'encrypt_directory=false',
+                  '',
+                  '[preset.0.options]',
+                  '',
+                  'custom_template/debug=""',
+                  'custom_template/release=""',
+                  'gradle_build/use_gradle_build=false',
+                  f'package/unique_name="{pkg}"',
+                  'package/name="TDM 1v1 Shooter"',
+                  'architectures/arm64-v8a=true',
+                  'architectures/armeabi-v7a=false',
+                  'architectures/x86_64=false',
+                  'architectures/x86=false',
+                  'screen/orientation=4',
+                  ''
+              ]
+              p.write_text("\n".join(lines), encoding="utf-8")
+          EOF
 
       - name: Import assets & textures (ETC2/ASTC)
         run: godot --headless --import --quit
@@ -139,7 +143,7 @@ screen/orientation=4
           git fetch origin main
           git checkout main
 
-          python3 - <<PY
+          python3 - <<EOF
           import json
           from pathlib import Path
 
@@ -158,7 +162,7 @@ screen/orientation=4
               "apk_url": "${APK_URL}"
           }
           p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-          PY
+          EOF
 
           git add version.json
           git commit -m "chore: bump version.json to ${TAG_NAME}" || true
