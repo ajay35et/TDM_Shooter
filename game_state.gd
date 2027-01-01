@@ -4,13 +4,13 @@ const APP_VERSION_CODE: int = 1
 const APP_VERSION_NAME: String = "1.0.1"
 const UPDATE_MANIFEST_URL: String = "https://raw.githubusercontent.com/ajay35et/TDM_Shooter/main/version.json"
 
-const SAVE_PATH = "user://tdm_save.cfg"
-const PORT = 7777
-const DISCOVERY_PORT = 7778
+const SAVE_PATH := "user://tdm_save.cfg"
+const PORT: int = 7777
+const DISCOVERY_PORT: int = 7778
 
-const SERVER_HOST = "duck-game-server.onrender.com"
-const SERVER_HTTP_URL = "https://" + SERVER_HOST + "/health"
-const SERVER_WS_URL = "wss://" + SERVER_HOST
+const SERVER_HOST := "duck-game-server.onrender.com"
+const SERVER_HTTP_URL := "https://" + SERVER_HOST + "/health"
+const SERVER_WS_URL := "wss://" + SERVER_HOST
 
 signal status_changed(msg: String)
 signal players_updated()
@@ -27,7 +27,10 @@ var graphics_quality: int = 0
 var master_volume: float = 0.8
 var music_volume: float = 0.40
 
-var hud_positions = {
+# Intro sirf app open hone par 1 baar chale
+var intro_played: bool = false
+
+var hud_positions := {
 	"FireBtn": Vector2(1130, 550),
 	"JumpBtn": Vector2(1020, 610),
 	"ReloadBtn": Vector2(1010, 540),
@@ -58,15 +61,16 @@ func _ready():
 	randomize()
 	team_code = generate_room_code()
 	load_settings()
-	multiplayer.peer_connected.connect(_on_peer_connected)
-	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
-	multiplayer.connected_to_server.connect(_on_connected_to_server)
-	multiplayer.connection_failed.connect(_on_connection_failed)
+	if multiplayer:
+		multiplayer.peer_connected.connect(_on_peer_connected)
+		multiplayer.peer_disconnected.connect(_on_peer_disconnected)
+		multiplayer.connected_to_server.connect(_on_connected_to_server)
+		multiplayer.connection_failed.connect(_on_connection_failed)
 
 func generate_room_code() -> String:
-	var nums = str(randi_range(100000, 999999))
-	var letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-	var letter = letters[randi() % letters.length()]
+	var nums := str(randi_range(100000, 999999))
+	var letters := "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	var letter := letters[randi() % letters.length()]
 	return nums + letter
 
 # -------- Render Server Wake-Up Check --------
@@ -81,7 +85,7 @@ func check_and_wake_server():
 	add_child(_wake_http)
 	_wake_http.request_completed.connect(_on_wake_completed)
 
-	var err = _wake_http.request(SERVER_HTTP_URL)
+	var err := _wake_http.request(SERVER_HTTP_URL)
 	if err != OK:
 		status_changed.emit("Server offline! Retrying...")
 		_retry_wake_later()
@@ -108,7 +112,7 @@ func connect_ws():
 	if ws != null:
 		return
 	ws = WebSocketPeer.new()
-	var err = ws.connect_to_url(SERVER_WS_URL)
+	var err := ws.connect_to_url(SERVER_WS_URL)
 	if err != OK:
 		ws = null
 		ws_connected = false
@@ -120,12 +124,12 @@ func _send_ws(obj: Dictionary):
 func _process(delta):
 	if ws:
 		ws.poll()
-		var state = ws.get_ready_state()
+		var state := ws.get_ready_state()
 		if state == WebSocketPeer.STATE_OPEN:
 			if not ws_connected:
 				ws_connected = true
 			while ws.get_available_packet_count() > 0:
-				var txt = ws.get_packet().get_string_from_utf8()
+				var txt := ws.get_packet().get_string_from_utf8()
 				var parsed = JSON.parse_string(txt)
 				if typeof(parsed) == TYPE_DICTIONARY:
 					_handle_ws_message(parsed)
@@ -135,9 +139,9 @@ func _process(delta):
 
 	if is_broadcasting and udp_server:
 		while udp_server.get_available_packet_count() > 0:
-			var pkt = udp_server.get_packet().get_string_from_utf8()
-			var sender_ip = udp_server.get_packet_ip()
-			var sender_port = udp_server.get_packet_port()
+			var pkt := udp_server.get_packet().get_string_from_utf8()
+			var sender_ip := udp_server.get_packet_ip()
+			var sender_port := udp_server.get_packet_port()
 			if pkt == "FIND_TDM:" + team_code:
 				udp_server.set_dest_address(sender_ip, sender_port)
 				udp_server.put_packet(("FOUND_TDM:" + team_code).to_utf8_buffer())
@@ -146,8 +150,8 @@ func _process(delta):
 		search_timer += delta
 		retry_timer += delta
 		while udp_client.get_available_packet_count() > 0:
-			var reply = udp_client.get_packet().get_string_from_utf8()
-			var host_ip = udp_client.get_packet_ip()
+			var reply := udp_client.get_packet().get_string_from_utf8()
+			var host_ip := udp_client.get_packet_ip()
 			if reply == "FOUND_TDM:" + search_code:
 				stop_discovery()
 				status_changed.emit("ROOM FOUND! Connecting...")
@@ -183,8 +187,8 @@ func _handle_ws_message(msg: Dictionary):
 				"data": {"kind": "name", "id": my_online_id, "name": player_name}
 			})
 		"peer_joined":
-			var pid = int(msg.get("peerId", 0))
-			var pname = String(msg.get("name", "Player"))
+			var pid := int(msg.get("peerId", 0))
+			var pname := String(msg.get("name", "Player"))
 			connected_players[pid] = pname
 			players_updated.emit()
 			_send_ws({
@@ -239,39 +243,50 @@ func stop_discovery():
 		udp_client = null
 
 func get_subnet_broadcast() -> String:
-	var ip = get_local_ip()
-	var parts = ip.split(".")
+	var ip := get_local_ip()
+	var parts := ip.split(".")
 	if parts.size() == 4:
 		return "%s.%s.%s.255" % [parts[0], parts[1], parts[2]]
 	return "255.255.255.255"
 
 func send_discovery_packet(sock: PacketPeerUDP, msg: String):
-	var data = msg.to_utf8_buffer()
-	var subnet_bc = get_subnet_broadcast()
+	var data := msg.to_utf8_buffer()
+	var subnet_bc := get_subnet_broadcast()
 	for target in [subnet_bc, "255.255.255.255", "127.0.0.1"]:
 		sock.set_dest_address(target, DISCOVERY_PORT)
 		sock.put_packet(data)
 
 func save_settings():
-	var cfg = ConfigFile.new()
+	var cfg := ConfigFile.new()
 	cfg.set_value("profile", "name", player_name)
+	cfg.set_value("game", "player_name", player_name)
+	cfg.set_value("game", "selected_map", selected_map)
 	cfg.set_value("audio", "volume", master_volume)
+	cfg.set_value("game", "master_volume", master_volume)
 	cfg.set_value("audio", "music_volume", music_volume)
 	cfg.set_value("gfx", "quality", graphics_quality)
+	cfg.set_value("game", "graphics_quality", graphics_quality)
 	for key in hud_positions.keys():
 		cfg.set_value("hud", key, hud_positions[key])
+	cfg.set_value("hud", "positions", hud_positions)
 	cfg.save(SAVE_PATH)
 
 func load_settings():
-	var cfg = ConfigFile.new()
+	var cfg := ConfigFile.new()
 	if cfg.load(SAVE_PATH) != OK:
 		return
-	player_name = cfg.get_value("profile", "name", "Player")
-	master_volume = cfg.get_value("audio", "volume", 0.8)
-	music_volume = cfg.get_value("audio", "music_volume", 0.40)
-	graphics_quality = cfg.get_value("gfx", "quality", 0)
-	for key in hud_positions.keys():
-		hud_positions[key] = cfg.get_value("hud", key, hud_positions[key])
+	var loaded_name = cfg.get_value("game", "player_name", cfg.get_value("profile", "name", player_name))
+	player_name = str(loaded_name)
+	selected_map = str(cfg.get_value("game", "selected_map", selected_map))
+	master_volume = float(cfg.get_value("game", "master_volume", cfg.get_value("audio", "volume", master_volume)))
+	music_volume = float(cfg.get_value("audio", "music_volume", music_volume))
+	graphics_quality = int(cfg.get_value("game", "graphics_quality", cfg.get_value("gfx", "quality", graphics_quality)))
+	var saved_pos = cfg.get_value("hud", "positions", null)
+	if saved_pos is Dictionary:
+		hud_positions = saved_pos
+	else:
+		for key in hud_positions.keys():
+			hud_positions[key] = cfg.get_value("hud", key, hud_positions[key])
 
 func get_local_ip() -> String:
 	for addr in IP.get_local_addresses():
@@ -298,7 +313,7 @@ func host_game() -> String:
 
 	stop_discovery()
 	peer = ENetMultiplayerPeer.new()
-	var err = peer.create_server(PORT, 4)
+	var err := peer.create_server(PORT, 4)
 	if err == OK:
 		multiplayer.multiplayer_peer = peer
 		is_lan_host = true
@@ -314,7 +329,7 @@ func host_game() -> String:
 
 func restore_previous_team_code() -> String:
 	if is_lan_host and previous_team_code != "":
-		var temp = team_code
+		var temp := team_code
 		team_code = previous_team_code
 		previous_team_code = temp
 		if ws and ws_connected:
@@ -323,7 +338,7 @@ func restore_previous_team_code() -> String:
 	return ""
 
 func join_game_by_code(code: String) -> String:
-	var clean_code = code.strip_edges().to_upper()
+	var clean_code := code.strip_edges().to_upper()
 
 	if clean_code == "":
 		if ws and ws_connected:
@@ -352,7 +367,7 @@ func join_game_by_code(code: String) -> String:
 
 func connect_to_host_ip(ip: String):
 	peer = ENetMultiplayerPeer.new()
-	var err = peer.create_client(ip, PORT)
+	var err := peer.create_client(ip, PORT)
 	if err == OK:
 		multiplayer.multiplayer_peer = peer
 		is_lan_host = false
@@ -444,6 +459,72 @@ func enter_match_scene(map_name: String):
 	get_tree().change_scene_to_file("res://main.tscn")
 
 func update_match_rules():
-	var opponent_count = max(connected_players.size() - 1, 1)
-	kills_to_win = opponent_count * 10
-	match_time_limit = opponent_count * 300.0
+	var opponent_count: int = max(connected_players.size() - 1, 1)
+	if selected_map == "Jungle":
+		kills_to_win = opponent_count * 15
+		match_time_limit = opponent_count * 360.0
+	else:
+		kills_to_win = opponent_count * 10
+		match_time_limit = opponent_count * 300.0
+
+func stop_lobby_music_safe():
+	if has_node("/root/MusicManager"):
+		var mm = get_node("/root/MusicManager")
+		if mm.has_method("stop_lobby_music"):
+			mm.stop_lobby_music()
+		elif mm.has_method("stop_music"):
+			mm.stop_music()
+		elif mm.has_method("stop"):
+			mm.stop()
+	var root = get_tree().current_scene
+	if root:
+		for node_name in ["LobbyMusic", "LobbyBGM", "MenuMusic"]:
+			var p = root.find_child(node_name, true, false)
+			if p is AudioStreamPlayer and p.playing:
+				p.stop()
+
+func apply_settings_panel_style(panel: Panel):
+	if not panel:
+		return
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = Color(0.05, 0.11, 0.24, 0.94)
+	sb.border_color = Color(0.12, 0.65, 1.0, 0.95)
+	sb.set_border_width_all(3)
+	sb.set_corner_radius_all(18)
+	sb.shadow_color = Color(0.0, 0.0, 0.0, 0.55)
+	sb.shadow_size = 14
+	sb.shadow_offset = Vector2(0, 6)
+	panel.add_theme_stylebox_override("panel", sb)
+
+func apply_glossy_button_style(btn: Button, main_color: Color, border_color: Color, radius: int = 12, font_size: int = 16):
+	if not btn:
+		return
+
+	var normal := StyleBoxFlat.new()
+	normal.bg_color = main_color
+	normal.border_color = border_color
+	normal.border_width_left = 2
+	normal.border_width_right = 2
+	normal.border_width_top = 2
+	normal.border_width_bottom = 5
+	normal.set_corner_radius_all(radius)
+	normal.shadow_color = Color(0.0, 0.0, 0.0, 0.35)
+	normal.shadow_size = 6
+	normal.shadow_offset = Vector2(0, 3)
+
+	var hover := normal.duplicate()
+	hover.bg_color = main_color.lightened(0.12)
+
+	var pressed := normal.duplicate()
+	pressed.bg_color = main_color.darkened(0.14)
+	pressed.border_width_bottom = 2
+	pressed.shadow_offset = Vector2(0, 1)
+
+	btn.add_theme_stylebox_override("normal", normal)
+	btn.add_theme_stylebox_override("hover", hover)
+	btn.add_theme_stylebox_override("pressed", pressed)
+	btn.add_theme_stylebox_override("focus", hover)
+	btn.add_theme_color_override("font_color", Color(1, 1, 1))
+	btn.add_theme_color_override("font_hover_color", Color(1, 1, 1))
+	btn.add_theme_color_override("font_pressed_color", Color(0.92, 0.96, 1.0))
+	btn.add_theme_font_size_override("font_size", font_size)
