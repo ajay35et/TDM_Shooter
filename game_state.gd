@@ -14,6 +14,8 @@ const SERVER_WS_URL := "wss://" + SERVER_HOST
 
 signal status_changed(msg: String)
 signal players_updated()
+signal map_changed(map_name: String)
+signal ws_relay_received(from_id: int, data: Dictionary)
 
 var player_name: String = "Player"
 var selected_map: String = "Iceburz"
@@ -27,7 +29,6 @@ var graphics_quality: int = 0
 var master_volume: float = 0.8
 var music_volume: float = 0.40
 
-# Intro sirf app open hone par 1 baar chale
 var intro_played: bool = false
 
 var hud_positions := {
@@ -39,16 +40,16 @@ var hud_positions := {
 
 var peer: ENetMultiplayerPeer
 var is_lan_host: bool = false
-var connected_players: Dictionary = {} # peer_id -> name
+var connected_players: Dictionary = {}
 
-# Online Server & WebSocket Relay
 var is_server_ready: bool = false
 var _wake_http: HTTPRequest
 var ws: WebSocketPeer
 var ws_connected: bool = false
 var my_online_id: int = 0
+var _pending_ws_queue: Array[Dictionary] = []
+var _ws_reconnect_timer: float = 0.0
 
-# UDP Auto-Discovery (Same Wi-Fi LAN fallback)
 var udp_server: PacketPeerUDP
 var udp_client: PacketPeerUDP
 var is_broadcasting: bool = false
@@ -67,13 +68,54 @@ func _ready():
 		multiplayer.connected_to_server.connect(_on_connected_to_server)
 		multiplayer.connection_failed.connect(_on_connection_failed)
 
+func is_ws_open() -> bool:
+	return ws != null and ws.get_ready_state() == WebSocketPeer.STATE_OPEN
+
+func has_active_multiplayer_session() -> bool:
+	if multiplayer and multiplayer.has_multiplayer_peer() and multiplayer.get_peers().size() > 0:
+		return true
+	if connected_players.size() >= 2:
+		return true
+	if is_ws_open() and (is_lan_host or my_online_id > 0):
+		return true
+	return false
+
+func is_lobby_leader() -> bool:
+	if multiplayer and multiplayer.has_multiplayer_peer():
+		return multiplayer.is_server()
+	if is_ws_open() or my_online_id > 0:
+		return is_lan_host
+	if connected_players.size() <= 1:
+		return true
+	return is_lan_host
+
+func _apply_synced_map_and_rules(map_name: String) -> void:
+	var clean_map := map_name.strip_edges()
+	if clean_map != "":
+		selected_map = clean_map
+	update_match_rules()
+	map_changed.emit(selected_map)
+
+func set_selected_map(map_name: String) -> bool:
+	if not is_lobby_leader():
+		return false
+	_apply_synced_map_and_rules(map_name)
+	if is_lan_host:
+		send_ws_relay(0, {
+			"kind": "map",
+			"map": selected_map,
+			"code": team_code
+		})
+	if multiplayer and multiplayer.has_multiplayer_peer() and multiplayer.is_server():
+		rpc("sync_lobby_map", selected_map)
+	return true
+
 func generate_room_code() -> String:
 	var nums := str(randi_range(100000, 999999))
 	var letters := "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 	var letter := letters[randi() % letters.length()]
 	return nums + letter
 
-# -------- Render Server Wake-Up Check --------
 func check_and_wake_server():
 	if _wake_http != null:
 		return
@@ -117,9 +159,31 @@ func connect_ws():
 		ws = null
 		ws_connected = false
 
+func _flush_pending_ws():
+	if not is_ws_open() or _pending_ws_queue.is_empty():
+		return
+	while not _pending_ws_queue.is_empty():
+		var item: Dictionary = _pending_ws_queue.pop_front()
+		ws.send_text(JSON.stringify(item))
+	ws.poll()
+
 func _send_ws(obj: Dictionary):
-	if ws and ws.get_ready_state() == WebSocketPeer.STATE_OPEN:
+	if is_ws_open():
 		ws.send_text(JSON.stringify(obj))
+		ws.poll()
+	else:
+		if _pending_ws_queue.size() >= 64:
+			_pending_ws_queue.pop_front()
+		_pending_ws_queue.append(obj)
+		if ws == null:
+			connect_ws()
+
+func send_ws_relay(to_id: int, data: Dictionary):
+	_send_ws({
+		"type": "relay",
+		"to": to_id,
+		"data": data
+	})
 
 func _process(delta):
 	if ws:
@@ -128,14 +192,29 @@ func _process(delta):
 		if state == WebSocketPeer.STATE_OPEN:
 			if not ws_connected:
 				ws_connected = true
-			while ws.get_available_packet_count() > 0:
-				var txt := ws.get_packet().get_string_from_utf8()
-				var parsed = JSON.parse_string(txt)
-				if typeof(parsed) == TYPE_DICTIONARY:
-					_handle_ws_message(parsed)
+				if is_lan_host and team_code != "":
+					ws.send_text(JSON.stringify({"type": "host", "code": team_code}))
+			_flush_pending_ws()
+			ws.poll()
 		elif state == WebSocketPeer.STATE_CLOSED:
+			if ws_connected:
+				status_changed.emit("Server connection lost! Reconnecting...")
 			ws_connected = false
 			ws = null
+			_ws_reconnect_timer = 0.5
+
+	if ws == null and (is_server_ready or is_lan_host or my_online_id > 0):
+		_ws_reconnect_timer -= delta
+		if _ws_reconnect_timer <= 0.0:
+			_ws_reconnect_timer = 1.5
+			connect_ws()
+
+	if ws and ws.get_ready_state() == WebSocketPeer.STATE_OPEN:
+		while ws.get_available_packet_count() > 0:
+			var txt := ws.get_packet().get_string_from_utf8()
+			var parsed = JSON.parse_string(txt)
+			if typeof(parsed) == TYPE_DICTIONARY:
+				_handle_ws_message(parsed)
 
 	if is_broadcasting and udp_server:
 		while udp_server.get_available_packet_count() > 0:
@@ -169,14 +248,22 @@ func _handle_ws_message(msg: Dictionary):
 		"hosted":
 			is_lan_host = true
 			my_online_id = 1
-			connected_players.clear()
+			var hcode := String(msg.get("code", team_code)).strip_edges().to_upper()
+			if hcode != "":
+				team_code = hcode
 			connected_players[1] = player_name
 			players_updated.emit()
 			if msg.get("isPublic", false):
 				status_changed.emit("ONLINE LOBBY (Waiting for players...)")
 		"joined":
 			is_lan_host = false
-			my_online_id = int(msg.get("peerId", 0))
+			my_online_id = int(msg.get("peerId", 2))
+			var jcode := String(msg.get("code", team_code)).strip_edges().to_upper()
+			if jcode != "":
+				team_code = jcode
+			if not connected_players.has(1):
+				connected_players[1] = "Leader"
+			connected_players[my_online_id] = player_name
 			if msg.get("isPublic", false):
 				status_changed.emit("JOINED ONLINE LOBBY! Waiting for Leader...")
 			else:
@@ -184,8 +271,9 @@ func _handle_ws_message(msg: Dictionary):
 			_send_ws({
 				"type": "relay",
 				"to": 1,
-				"data": {"kind": "name", "id": my_online_id, "name": player_name}
+				"data": {"kind": "name", "id": my_online_id, "name": player_name, "code": team_code}
 			})
+			players_updated.emit()
 		"peer_joined":
 			var pid := int(msg.get("peerId", 0))
 			var pname := String(msg.get("name", "Player"))
@@ -194,12 +282,12 @@ func _handle_ws_message(msg: Dictionary):
 			_send_ws({
 				"type": "relay",
 				"to": pid,
-				"data": {"kind": "name", "id": 1, "name": player_name}
+				"data": {"kind": "name", "id": 1, "name": player_name, "code": team_code}
 			})
 			_send_ws({
 				"type": "relay",
 				"to": pid,
-				"data": {"kind": "map", "map": selected_map}
+				"data": {"kind": "map", "map": selected_map, "code": team_code}
 			})
 		"peer_left":
 			connected_players.erase(int(msg.get("peerId", 0)))
@@ -207,10 +295,14 @@ func _handle_ws_message(msg: Dictionary):
 			status_changed.emit("A player left the lobby.")
 		"kicked":
 			connected_players.clear()
+			is_lan_host = false
+			my_online_id = 0
 			players_updated.emit()
 			status_changed.emit("You were kicked by the Leader!")
 		"host_left":
 			connected_players.clear()
+			is_lan_host = false
+			my_online_id = 0
 			players_updated.emit()
 			status_changed.emit("Leader closed the lobby.")
 		"error":
@@ -219,18 +311,36 @@ func _handle_ws_message(msg: Dictionary):
 			var data = msg.get("data", {})
 			if typeof(data) != TYPE_DICTIONARY:
 				return
+			var from_id := int(msg.get("from", 0))
 			match data.get("kind", ""):
 				"name":
-					connected_players[int(data.get("id", 0))] = String(data.get("name", "Player"))
+					var rid := int(data.get("id", from_id))
+					var rname := String(data.get("name", "Player"))
+					if rid != 0:
+						connected_players[rid] = rname
 					players_updated.emit()
 				"map":
-					selected_map = String(data.get("map", selected_map))
+					_apply_synced_map_and_rules(String(data.get("map", selected_map)))
 				"start":
-					selected_map = String(data.get("map", selected_map))
+					if is_lan_host and my_online_id == 1 and from_id == 1:
+						return
+					var rcode := String(data.get("code", "")).strip_edges().to_upper()
+					if rcode != "":
+						team_code = rcode
+					is_lan_host = false
+					if my_online_id <= 0:
+						my_online_id = 2
+					if not connected_players.has(1):
+						connected_players[1] = "Leader"
+					connected_players[my_online_id] = player_name
+					_apply_synced_map_and_rules(String(data.get("map", selected_map)))
 					my_kills = 0
 					enemy_kills = 0
-					update_match_rules()
-					get_tree().change_scene_to_file("res://main.tscn")
+					status_changed.emit("Leader started match...")
+					if get_tree().current_scene == null or get_tree().current_scene.scene_file_path != "res://main.tscn":
+						get_tree().change_scene_to_file("res://main.tscn")
+				_:
+					ws_relay_received.emit(from_id, data)
 
 func stop_discovery():
 	is_broadcasting = false
@@ -295,11 +405,22 @@ func get_local_ip() -> String:
 	return "127.0.0.1"
 
 func host_game() -> String:
+	if is_lan_host and is_ws_open() and team_code != "":
+		connected_players[1] = player_name
+		_send_ws({"type": "host", "code": team_code})
+		players_updated.emit()
+		return "TEAMCODE: " + team_code
+
 	previous_team_code = team_code
 	team_code = generate_room_code()
 
-	if ws and ws_connected:
+	if is_ws_open():
+		is_lan_host = true
+		my_online_id = 1
+		connected_players.clear()
+		connected_players[1] = player_name
 		_send_ws({"type": "host", "code": team_code})
+		players_updated.emit()
 		return "TEAMCODE: " + team_code
 
 	if is_lan_host and peer != null and multiplayer.has_multiplayer_peer():
@@ -332,16 +453,17 @@ func restore_previous_team_code() -> String:
 		var temp := team_code
 		team_code = previous_team_code
 		previous_team_code = temp
-		if ws and ws_connected:
+		if is_ws_open():
 			_send_ws({"type": "host", "code": team_code})
 		return "TEAMCODE: " + team_code
 	return ""
 
 func join_game_by_code(code: String) -> String:
 	var clean_code := code.strip_edges().to_upper()
+	is_lan_host = false
 
 	if clean_code == "":
-		if ws and ws_connected:
+		if is_ws_open():
 			_send_ws({"type": "quick_join", "name": player_name})
 			return "Joining ONLINE lobby..."
 		return "Online server waking up... please wait"
@@ -350,7 +472,8 @@ func join_game_by_code(code: String) -> String:
 		connect_to_host_ip(clean_code)
 		return "Connecting to " + clean_code + "..."
 
-	if ws and ws_connected:
+	if is_ws_open():
+		team_code = clean_code
 		_send_ws({"type": "join", "code": clean_code, "name": player_name})
 		return "Joining online: " + clean_code + "..."
 
@@ -377,7 +500,7 @@ func connect_to_host_ip(ip: String):
 func kick_player(target_id: int):
 	if target_id == 1:
 		return
-	if ws and ws_connected and is_lan_host:
+	if is_ws_open() and is_lan_host:
 		_send_ws({"type": "kick", "targetId": target_id})
 		connected_players.erase(target_id)
 		players_updated.emit()
@@ -396,6 +519,7 @@ func kick_player(target_id: int):
 func on_kicked_from_lobby():
 	multiplayer.multiplayer_peer = null
 	is_lan_host = false
+	my_online_id = 0
 	connected_players.clear()
 	players_updated.emit()
 	status_changed.emit("You were kicked by the Leader!")
@@ -427,35 +551,42 @@ func register_player_name(id: int, p_name: String):
 
 @rpc("authority", "reliable")
 func sync_lobby_map(map_name: String):
-	selected_map = map_name
+	_apply_synced_map_and_rules(map_name)
 
 func start_lan_match():
+	if not is_lobby_leader():
+		return
 	stop_discovery()
 	my_kills = 0
 	enemy_kills = 0
-	update_match_rules()
-	if ws and ws_connected and is_lan_host:
+	_apply_synced_map_and_rules(selected_map)
+
+	if is_lan_host:
 		_send_ws({
 			"type": "relay",
 			"to": 0,
-			"data": {"kind": "start", "map": selected_map}
+			"data": {"kind": "map", "map": selected_map, "code": team_code}
 		})
-		get_tree().change_scene_to_file("res://main.tscn")
-		return
-	if multiplayer.has_multiplayer_peer() and multiplayer.get_peers().size() > 0:
+		_send_ws({
+			"type": "relay",
+			"to": 0,
+			"data": {"kind": "start", "map": selected_map, "code": team_code}
+		})
+
+	if multiplayer and multiplayer.has_multiplayer_peer() and multiplayer.get_peers().size() > 0:
 		if multiplayer.is_server():
 			rpc("enter_match_scene", selected_map)
 			enter_match_scene(selected_map)
-	else:
-		get_tree().change_scene_to_file("res://main.tscn")
+			return
+
+	get_tree().change_scene_to_file("res://main.tscn")
 
 @rpc("authority", "reliable")
 func enter_match_scene(map_name: String):
 	stop_discovery()
-	selected_map = map_name
+	_apply_synced_map_and_rules(map_name)
 	my_kills = 0
 	enemy_kills = 0
-	update_match_rules()
 	get_tree().change_scene_to_file("res://main.tscn")
 
 func update_match_rules():
