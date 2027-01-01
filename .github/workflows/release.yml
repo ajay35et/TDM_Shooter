@@ -61,54 +61,45 @@ jobs:
           export/android/android_sdk_path = "${SDK_DIR}"
           EOF
 
-          python3 - <<'EOF'
-          from pathlib import Path
-          import re
+          PKG="com.krinzy.tdm1v1shooter"
+          if [ -f "export_presets.cfg" ]; then
+            if grep -q 'package/unique_name=' export_presets.cfg; then
+              sed -i "s|package/unique_name=\"[^\"]*\"|package/unique_name=\"${PKG}\"|g" export_presets.cfg
+            else
+              printf '\npackage/unique_name="%s"\n' "$PKG" >> export_presets.cfg
+            fi
+          else
+            cat <<EOF > export_presets.cfg
+          [preset.0]
 
-          pkg = "com.krinzy.tdm1v1shooter"
-          p = Path("export_presets.cfg")
+          name="Android"
+          platform="Android"
+          runnable=true
+          dedicated_server=false
+          custom_features=""
+          export_filter="all_resources"
+          include_filter=""
+          exclude_filter=""
+          export_path=""
+          encryption_include_filters=""
+          encryption_exclude_filters=""
+          encrypt_pck=false
+          encrypt_directory=false
 
-          if p.exists():
-              txt = p.read_text(encoding="utf-8")
-              if 'package/unique_name=' in txt:
-                  txt = re.sub(r'package/unique_name="[^"]*"', f'package/unique_name="{pkg}"', txt)
-              else:
-                  txt += f'\npackage/unique_name="{pkg}"\n'
-              p.write_text(txt, encoding="utf-8")
-          else:
-              lines = [
-                  '[preset.0]',
-                  '',
-                  'name="Android"',
-                  'platform="Android"',
-                  'runnable=true',
-                  'dedicated_server=false',
-                  'custom_features=""',
-                  'export_filter="all_resources"',
-                  'include_filter=""',
-                  'exclude_filter=""',
-                  'export_path=""',
-                  'encryption_include_filters=""',
-                  'encryption_exclude_filters=""',
-                  'encrypt_pck=false',
-                  'encrypt_directory=false',
-                  '',
-                  '[preset.0.options]',
-                  '',
-                  'custom_template/debug=""',
-                  'custom_template/release=""',
-                  'gradle_build/use_gradle_build=false',
-                  f'package/unique_name="{pkg}"',
-                  'package/name="TDM 1v1 Shooter"',
-                  'architectures/arm64-v8a=true',
-                  'architectures/armeabi-v7a=false',
-                  'architectures/x86_64=false',
-                  'architectures/x86=false',
-                  'screen/orientation=4',
-                  ''
-              ]
-              p.write_text("\n".join(lines), encoding="utf-8")
+          [preset.0.options]
+
+          custom_template/debug=""
+          custom_template/release=""
+          gradle_build/use_gradle_build=false
+          package/unique_name="${PKG}"
+          package/name="TDM 1v1 Shooter"
+          architectures/arm64-v8a=true
+          architectures/armeabi-v7a=false
+          architectures/x86_64=false
+          architectures/x86=false
+          screen/orientation=4
           EOF
+          fi
 
       - name: Import assets & textures (ETC2/ASTC)
         run: godot --headless --import --quit
@@ -143,25 +134,22 @@ jobs:
           git fetch origin main
           git checkout main
 
-          python3 - <<EOF
-          import json
-          from pathlib import Path
+          OLD_CODE=0
+          if [ -f "version.json" ]; then
+            PARSED_CODE=$(sed -n 's/.*"version_code"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' version.json | head -n 1)
+            if [ -n "$PARSED_CODE" ]; then
+              OLD_CODE="$PARSED_CODE"
+            fi
+          fi
+          NEW_CODE=$((OLD_CODE + 1))
 
-          p = Path("version.json")
-          old_code = 0
-          if p.exists():
-              try:
-                  old_code = int(json.loads(p.read_text(encoding="utf-8")).get("version_code", 0))
-              except Exception:
-                  old_code = 0
-
-          data = {
-              "version_code": old_code + 1,
-              "version_name": "${VER_NAME}",
-              "info": "Update ${VER_NAME} is now available with improvements and fixes.",
-              "apk_url": "${APK_URL}"
+          cat <<EOF > version.json
+          {
+            "version_code": ${NEW_CODE},
+            "version_name": "${VER_NAME}",
+            "info": "Update ${VER_NAME} is now available with improvements and fixes.",
+            "apk_url": "${APK_URL}"
           }
-          p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
           EOF
 
           git add version.json
