@@ -21,6 +21,40 @@ const JUNGLE_TREES_DIR     := "res://assets/jungle/trees/"
 const JUNGLE_ANIMALS_DIR   := "res://assets/jungle/animals/"
 const JUNGLE_FENCES_DIR    := "res://assets/jungle/fences/"
 
+const JUNGLE_BUILDING_MODELS := [
+	"Barn.obj",
+	"BigBarn.obj",
+	"ChickenCoop.obj",
+	"OpenBarn.obj",
+	"Silo.obj",
+	"Silo_House.obj",
+	"SmallBarn.obj",
+	"TowerWindmill.obj",
+	"WaterTower.obj",
+	"Well.obj",
+	"Windmill.obj",
+]
+
+const JUNGLE_FENCE_MODELS := [
+	"Fence.obj",
+	"Fence2.obj",
+]
+
+const JUNGLE_ANIMAL_MODELS := [
+	"Alpaca.gltf",
+	"Bull.gltf",
+	"Cow.gltf",
+	"Deer.gltf",
+	"Donkey.gltf",
+	"Fox.gltf",
+	"Horse.gltf",
+	"Horse_White.gltf",
+	"Husky.gltf",
+	"ShibaInu.gltf",
+	"Stag.gltf",
+	"Wolf.gltf",
+]
+
 const ANIMAL_KILL_SOUND_GROUPS := [
 	[
 		"res://assets/jungle/animals/kyu.mp3",
@@ -82,6 +116,7 @@ class AnimalHitbox extends StaticBody3D:
 			owner_map.damage_jungle_animal(animal_index, amount)
 
 func _ready():
+	GameState.stop_lobby_music_safe()
 	setup_sky_and_sun()
 
 	if GameState.selected_map == "Ruin":
@@ -132,22 +167,44 @@ func setup_sky_and_sun():
 	sun.rotation_degrees = Vector3(-45, 35, 0)
 	sun.shadow_enabled = GameState.graphics_quality >= 2
 
+func _collect_existing_paths(dir_path: String, names: Array) -> Array[String]:
+	var files: Array[String] = []
+	for fname in names:
+		var full_path: String = dir_path + str(fname)
+		if ResourceLoader.exists(full_path):
+			files.append(full_path)
+	return files
+
 func _list_model_files(dir_path: String) -> Array[String]:
 	var files: Array[String] = []
-	if not DirAccess.dir_exists_absolute(dir_path):
+	if dir_path == JUNGLE_BUILDINGS_DIR:
+		files = _collect_existing_paths(JUNGLE_BUILDINGS_DIR, JUNGLE_BUILDING_MODELS)
+	elif dir_path == JUNGLE_FENCES_DIR:
+		files = _collect_existing_paths(JUNGLE_FENCES_DIR, JUNGLE_FENCE_MODELS)
+		if files.is_empty():
+			files = _collect_existing_paths(JUNGLE_BUILDINGS_DIR, JUNGLE_FENCE_MODELS)
+	elif dir_path == JUNGLE_ANIMALS_DIR:
+		files = _collect_existing_paths(JUNGLE_ANIMALS_DIR, JUNGLE_ANIMAL_MODELS)
+	elif dir_path == JUNGLE_TREES_DIR:
+		files = _collect_existing_paths(JUNGLE_TREES_DIR, JUNGLE_BIRCH_TREES + JUNGLE_DEAD_TREES)
+
+	if not files.is_empty():
 		return files
-	var dir := DirAccess.open(dir_path)
-	if dir == null:
-		return files
-	dir.list_dir_begin()
-	var fname := dir.get_next()
-	while fname != "":
-		if not dir.current_is_dir():
-			var lower := fname.to_lower()
-			if lower.ends_with(".glb") or lower.ends_with(".gltf") or lower.ends_with(".obj"):
-				files.append(dir_path + fname)
-		fname = dir.get_next()
-	dir.list_dir_end()
+
+	if DirAccess.dir_exists_absolute(dir_path):
+		var dir := DirAccess.open(dir_path)
+		if dir != null:
+			dir.list_dir_begin()
+			var fname := dir.get_next()
+			while fname != "":
+				if not dir.current_is_dir():
+					var lower := fname.to_lower()
+					if lower.ends_with(".glb") or lower.ends_with(".gltf") or lower.ends_with(".obj"):
+						var candidate := dir_path + fname
+						if ResourceLoader.exists(candidate):
+							files.append(candidate)
+				fname = dir.get_next()
+			dir.list_dir_end()
 	return files
 
 func _load_model_node(path: String) -> Node3D:
@@ -423,17 +480,8 @@ func _build_jungle_buildings():
 		_building_obstacles.append({"pos": Vector3(pos.x, 0.0, pos.z), "radius": obs_radius})
 
 func _build_jungle_trees():
-	var birch_paths: Array[String] = []
-	for fname in JUNGLE_BIRCH_TREES:
-		var p: String = JUNGLE_TREES_DIR + str(fname)
-		if ResourceLoader.exists(p):
-			birch_paths.append(p)
-
-	var dead_paths: Array[String] = []
-	for fname in JUNGLE_DEAD_TREES:
-		var p: String = JUNGLE_TREES_DIR + str(fname)
-		if ResourceLoader.exists(p):
-			dead_paths.append(p)
+	var birch_paths := _collect_existing_paths(JUNGLE_TREES_DIR, JUNGLE_BIRCH_TREES)
+	var dead_paths := _collect_existing_paths(JUNGLE_TREES_DIR, JUNGLE_DEAD_TREES)
 
 	if birch_paths.is_empty() and dead_paths.is_empty():
 		var scanned := _list_model_files(JUNGLE_TREES_DIR)
