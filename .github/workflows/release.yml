@@ -15,6 +15,7 @@ jobs:
       image: barichello/godot-ci:4.8
     env:
       EXPORT_NAME: tdm_game
+      ANDROID_PACKAGE_NAME: com.krinzy.tdm1v1shooter
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -29,8 +30,12 @@ jobs:
 
       - name: Setup Android SDK build-tools
         run: |
+          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/lib/android-sdk}}"
+          export ANDROID_SDK_ROOT="$SDK_DIR"
+          export ANDROID_HOME="$SDK_DIR"
           yes | sdkmanager --licenses > /dev/null || true
           sdkmanager "build-tools;36.1.0" "platforms;android-36" || sdkmanager "build-tools;36.1.0"
+          adb kill-server > /dev/null 2>&1 || true
 
       - name: Decode Release Keystore from GitHub Secrets
         run: |
@@ -38,14 +43,16 @@ jobs:
           echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 --decode > "$HOME/.android/release.jks"
           ls -lh "$HOME/.android/release.jks"
 
-      - name: Configure Godot Editor Settings for Android Export
+      - name: Configure Godot Editor Settings & Package Name
         run: |
           JAVA_PATH="${JAVA_HOME:-}"
           if [ -z "$JAVA_PATH" ] || [ ! -d "$JAVA_PATH" ]; then
             JAVA_PATH=$(dirname $(dirname $(readlink -f $(which javac))))
           fi
+          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/lib/android-sdk}}"
+
           echo "Detected JAVA_PATH=$JAVA_PATH"
-          echo "Detected ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-/usr/lib/android-sdk}"
+          echo "Detected ANDROID_SDK_ROOT=$SDK_DIR"
 
           mkdir -p "$HOME/.config/godot"
           cat <<EOF > "$HOME/.config/godot/editor_settings-4.8.tres"
@@ -53,19 +60,41 @@ jobs:
 
           [resource]
           export/android/java_sdk_path = "${JAVA_PATH}"
-          export/android/android_sdk_path = "${ANDROID_SDK_ROOT:-/usr/lib/android-sdk}"
+          export/android/android_sdk_path = "${SDK_DIR}"
           EOF
+
+          if [ -f "export_presets.cfg" ]; then
+            python3 - <<'PY'
+from pathlib import Path
+import re
+
+p = Path("export_presets.cfg")
+txt = p.read_text(encoding="utf-8")
+pkg = "com.krinzy.tdm1v1shooter"
+if 'package/unique_name=' in txt:
+    txt = re.sub(r'package/unique_name="[^"]*"', f'package/unique_name="{pkg}"', txt)
+else:
+    txt += f'\npackage/unique_name="{pkg}"\n'
+p.write_text(txt, encoding="utf-8")
+PY
+          fi
+
+      - name: Import assets & textures (ETC2/ASTC)
+        run: |
+          godot --headless --import --quit
 
       - name: Setup export directory
         run: mkdir -p build/android
 
       - name: Export Signed Release Android APK
         env:
-          GODOT_ANDROID_KEYSTORE_RELEASE_PATH: ${{ github.workspace }}/../.android/release.jks
+          GODOT_ANDROID_KEYSTORE_RELEASE_PATH: /root/.android/release.jks
           GODOT_ANDROID_KEYSTORE_RELEASE_USER: ${{ secrets.ANDROID_KEYSTORE_USER }}
           GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
-          export GODOT_ANDROID_KEYSTORE_RELEASE_PATH="$HOME/.android/release.jks"
+          KEYSTORE_FILE="$HOME/.android/release.jks"
+          [ -f "$KEYSTORE_FILE" ] || KEYSTORE_FILE="/root/.android/release.jks"
+          export GODOT_ANDROID_KEYSTORE_RELEASE_PATH="$KEYSTORE_FILE"
           godot --headless --export-release "Android" "build/android/${EXPORT_NAME}.apk"
 
       - name: Create GitHub Release & Upload APK
