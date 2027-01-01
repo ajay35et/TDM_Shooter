@@ -45,9 +45,12 @@ var gyro_sensitivity: float = 1.6
 var gyro_btn: Button
 var gyro_sens_lbl: Label
 var gyro_sens_slider: HSlider
+var _last_gravity_dir: Vector3 = Vector3.ZERO
+var _has_gravity_baseline: bool = false
 
 var remote_players: Dictionary = {}
 var net_sync_timer: float = 0.0
+var _ws_announce_timer: float = 0.0
 
 var score_label: Label
 var timer_label: Label
@@ -84,10 +87,47 @@ var sfx_heal: AudioStreamPlayer
 var sfx_win: AudioStreamPlayer
 var sfx_lose: AudioStreamPlayer
 
+func _crossfade_music_to(track_key: String, duration: float = 0.8) -> void:
+	if MusicManager.has_method("fade_to_track"):
+		MusicManager.fade_to_track(track_key, duration)
+	else:
+		var target_vol: float = MusicManager.music_volume
+		MusicManager.set_music_volume(0.0)
+		MusicManager.play_for_map(track_key)
+		if target_vol > 0.0:
+			var tw := create_tween()
+			tw.tween_method(func(v: float): MusicManager.set_music_volume(v), 0.0, target_vol, duration)
+
+func _has_two_or_more_users() -> bool:
+	if multiplayer and multiplayer.has_multiplayer_peer() and multiplayer.get_peers().size() > 0:
+		return true
+	if GameState.has_method("has_active_multiplayer_session") and GameState.has_active_multiplayer_session():
+		return true
+	return GameState.connected_players.size() >= 2 or remote_players.size() > 0
+
+func _get_local_sync_id() -> int:
+	if multiplayer and multiplayer.has_multiplayer_peer():
+		return multiplayer.get_unique_id()
+	if GameState.my_online_id > 0:
+		return GameState.my_online_id
+	return 1 if GameState.is_lan_host else 2
+
+func _clear_existing_bots():
+	var parent_node = get_parent()
+	if not parent_node:
+		return
+	for child in parent_node.get_children():
+		if child.name == "EnemyBot":
+			child.queue_free()
+
 func _ready():
 	GameState.stop_lobby_music_safe()
+	_crossfade_music_to(GameState.selected_map, 0.8)
 	GameState.update_match_rules()
 	match_time_left = GameState.match_time_limit
+
+	if GameState.has_signal("ws_relay_received") and not GameState.ws_relay_received.is_connected(_on_ws_relay_received):
+		GameState.ws_relay_received.connect(_on_ws_relay_received)
 
 	if GameState.selected_map == "Iceburz":
 		global_position = Vector3(0, 3.0, 0)
@@ -118,9 +158,22 @@ func _ready():
 	call_deferred("_init_match_entities")
 
 func _init_match_entities():
-	spawn_enemy_bot()
+	if _has_two_or_more_users():
+		_clear_existing_bots()
+	else:
+		spawn_enemy_bot()
 	spawn_remote_players()
 	spawn_heart_pickup()
+	_announce_ws_presence()
+
+func _announce_ws_presence():
+	if GameState.has_method("is_ws_open") and GameState.is_ws_open():
+		GameState.send_ws_relay(0, {
+			"kind": "player_ready",
+			"id": _get_local_sync_id(),
+			"name": GameState.player_name,
+			"code": GameState.team_code
+		})
 
 func show_spawning_overlay():
 	GameState.stop_lobby_music_safe()
@@ -162,7 +215,7 @@ func show_spawning_overlay():
 func go_back_to_lobby():
 	set_settings_open(false)
 	stop_end_sounds()
-	MusicManager.play_for_map("Lobby")
+	_crossfade_music_to("Lobby", 0.8)
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	get_tree().change_scene_to_file("res://lobby.tscn")
 
@@ -249,36 +302,128 @@ func load_player_character_model():
 		if anims.size() > 0: walk_anim_name = anims[0]
 
 func spawn_enemy_bot():
-	if multiplayer.has_multiplayer_peer() and multiplayer.get_peers().size() > 0: return
+	if _has_two_or_more_users():
+		return
 	var parent_node = get_parent()
 	if not parent_node: return
 	var bot_script = load("res://enemy_bot.gd")
 	if not bot_script: return
 	var bot = CharacterBody3D.new()
+	bot.name = "EnemyBot"
 	bot.set_script(bot_script)
 	bot.position = Vector3(0, 2.5, -20)
 	bot.player_ref = self
 	parent_node.add_child.call_deferred(bot)
 
-func spawn_remote_players():
-	if not multiplayer.has_multiplayer_peer():
+func _ensure_remote_player(id: int, pname: String = ""):
+	var local_id := _get_local_sync_id()
+	if id <= 0 or id == local_id:
+		return
+	_clear_existing_bots()
+	if remote_players.has(id) and is_instance_valid(remote_players[id]):
+		var existing = remote_players[id]
+		if pname.strip_edges() != "" and "display_name" in existing:
+			existing.display_name = pname.strip_edges()
 		return
 	var parent_node = get_parent()
-	if not parent_node: return
+	if not parent_node:
+		return
 	var script = load("res://remote_player.gd")
-	if not script: return
-	for id in multiplayer.get_peers():
-		if remote_players.has(id):
-			continue
-		var rp = Node3D.new()
-		rp.name = "RemotePlayer_" + str(id)
-		rp.set_script(script)
-		rp.peer_id = id
-		rp.display_name = GameState.connected_players.get(id, "Player " + str(id))
-		rp.local_player_ref = self
-		rp.position = Vector3(0, 1.5, -18 if multiplayer.is_server() else 18)
-		parent_node.add_child.call_deferred(rp)
-		remote_players[id] = rp
+	if not script:
+		return
+	var rp = Node3D.new()
+	rp.name = "RemotePlayer_" + str(id)
+	rp.set_script(script)
+	rp.peer_id = id
+	var resolved_name := pname.strip_edges()
+	if resolved_name == "":
+		resolved_name = str(GameState.connected_players.get(id, "Player " + str(id)))
+	rp.display_name = resolved_name
+	rp.local_player_ref = self
+	rp.position = Vector3(0, 1.5, -18 if GameState.is_lobby_leader() else 18)
+	parent_node.add_child.call_deferred(rp)
+	remote_players[id] = rp
+
+func spawn_remote_players():
+	var local_id := _get_local_sync_id()
+	if multiplayer and multiplayer.has_multiplayer_peer():
+		for id in multiplayer.get_peers():
+			_ensure_remote_player(int(id), str(GameState.connected_players.get(id, "")))
+	for id in GameState.connected_players.keys():
+		var pid := int(id)
+		if pid != local_id:
+			_ensure_remote_player(pid, str(GameState.connected_players[id]))
+
+func _apply_remote_hit(target_id: int, dmg: int):
+	var attacker_id := _get_local_sync_id()
+	if multiplayer and multiplayer.has_multiplayer_peer() and multiplayer.get_peers().has(target_id):
+		rpc_id(target_id, "receive_remote_damage", dmg, global_position, attacker_id)
+	elif GameState.has_method("is_ws_open") and GameState.is_ws_open():
+		GameState.send_ws_relay(target_id, {
+			"kind": "damage",
+			"target_id": target_id,
+			"attacker_id": attacker_id,
+			"amount": dmg,
+			"x": global_position.x,
+			"y": global_position.y,
+			"z": global_position.z
+		})
+
+func _on_ws_relay_received(from_id: int, data: Dictionary):
+	var kind := String(data.get("kind", ""))
+	var sender_id := int(data.get("id", from_id))
+	if sender_id <= 0:
+		sender_id = from_id
+	var local_id := _get_local_sync_id()
+	if sender_id == local_id:
+		return
+
+	match kind:
+		"player_ready":
+			var rname := String(data.get("name", ""))
+			if rname != "":
+				GameState.connected_players[sender_id] = rname
+			_ensure_remote_player(sender_id, rname)
+		"transform":
+			var rname := String(data.get("name", ""))
+			_ensure_remote_player(sender_id, rname)
+			var pos := Vector3(float(data.get("x", 0.0)), float(data.get("y", 1.5)), float(data.get("z", 0.0)))
+			var rot_y := float(data.get("rot_y", 0.0))
+			var moving := bool(data.get("moving", false))
+			if remote_players.has(sender_id) and is_instance_valid(remote_players[sender_id]):
+				remote_players[sender_id].update_transform(pos, rot_y, moving)
+		"vis":
+			_ensure_remote_player(sender_id)
+			var vis := bool(data.get("visible", true))
+			if remote_players.has(sender_id) and is_instance_valid(remote_players[sender_id]):
+				remote_players[sender_id].visible = vis
+		"tracer":
+			var fpos := Vector3(float(data.get("fx", 0.0)), float(data.get("fy", 0.0)), float(data.get("fz", 0.0)))
+			var tpos := Vector3(float(data.get("tx", 0.0)), float(data.get("ty", 0.0)), float(data.get("tz", 0.0)))
+			spawn_bullet_tracer(fpos, tpos)
+		"damage":
+			var target_id := int(data.get("target_id", local_id))
+			if target_id != local_id:
+				return
+			var dmg := int(data.get("amount", 50))
+			var attacker_id := int(data.get("attacker_id", sender_id))
+			var apos := Vector3(float(data.get("x", 0.0)), float(data.get("y", 0.0)), float(data.get("z", 0.0)))
+			if match_ended or is_dead:
+				return
+			var was_alive = not is_dead
+			apply_player_damage(dmg, apos)
+			if was_alive and is_dead:
+				GameState.send_ws_relay(attacker_id, {
+					"kind": "kill_confirm",
+					"attacker_id": attacker_id,
+					"victim_name": GameState.player_name
+				})
+		"kill_confirm":
+			var attacker_id := int(data.get("attacker_id", 0))
+			if attacker_id != 0 and attacker_id != local_id:
+				return
+			var vname := String(data.get("victim_name", "Opponent"))
+			confirm_remote_kill(vname)
 
 func spawn_heart_pickup():
 	var parent_node = get_parent()
@@ -373,6 +518,48 @@ func set_settings_open(is_open: bool):
 	if not OS.has_feature("mobile"):
 		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE if is_open else Input.MOUSE_MODE_CAPTURED
 
+func _make_mobile_slider(min_v: float, max_v: float, step_v: float, init_v: float, pos: Vector2, width: float) -> HSlider:
+	var s := HSlider.new()
+	s.min_value = min_v
+	s.max_value = max_v
+	s.step = step_v
+	s.value = init_v
+	s.position = pos
+	s.size = Vector2(width, 36)
+	s.custom_minimum_size = Vector2(width, 36)
+	s.focus_mode = Control.FOCUS_NONE
+	s.mouse_filter = Control.MOUSE_FILTER_STOP
+
+	var groove := StyleBoxFlat.new()
+	groove.bg_color = Color(0.14, 0.22, 0.36, 0.95)
+	groove.set_corner_radius_all(5)
+	groove.content_margin_top = 12
+	groove.content_margin_bottom = 12
+
+	var grabber := StyleBoxFlat.new()
+	grabber.bg_color = Color(0.18, 0.85, 0.35, 1.0)
+	grabber.set_corner_radius_all(8)
+	grabber.expand_margin_top = 8
+	grabber.expand_margin_bottom = 8
+	grabber.expand_margin_left = 6
+	grabber.expand_margin_right = 6
+
+	s.add_theme_stylebox_override("slider", groove)
+	s.add_theme_stylebox_override("grabber_area", grabber)
+	s.add_theme_stylebox_override("grabber_area_highlight", grabber)
+	s.add_theme_stylebox_override("grabber", grabber)
+	s.add_theme_stylebox_override("grabber_highlight", grabber)
+
+	s.gui_input.connect(func(event: InputEvent):
+		if event is InputEventScreenTouch and event.pressed:
+			var ratio := clampf(event.position.x / max(s.size.x, 1.0), 0.0, 1.0)
+			s.value = snappedf(lerpf(s.min_value, s.max_value, ratio), s.step)
+		elif event is InputEventScreenDrag:
+			var ratio := clampf(event.position.x / max(s.size.x, 1.0), 0.0, 1.0)
+			s.value = snappedf(lerpf(s.min_value, s.max_value, ratio), s.step)
+	)
+	return s
+
 func build_hud_and_menus():
 	if not canvas: return
 
@@ -383,7 +570,6 @@ func build_hud_and_menus():
 	var red_main := Color(0.95, 0.12, 0.25)
 	var red_border := Color(0.45, 0.04, 0.10)
 
-	# --- KILL FEED (Top Left) ---
 	kill_feed_label = Label.new()
 	kill_feed_label.set_anchors_preset(Control.PRESET_TOP_LEFT)
 	kill_feed_label.offset_left = 20
@@ -419,7 +605,6 @@ func build_hud_and_menus():
 	back_dmg_indicator.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	canvas.add_child(back_dmg_indicator)
 
-	# --- SCORE (Top Center) ---
 	score_label = Label.new()
 	score_label.set_anchors_preset(Control.PRESET_CENTER_TOP)
 	score_label.offset_left = -240
@@ -431,7 +616,6 @@ func build_hud_and_menus():
 	score_label.text = "YOU: 0 / %d  |  ENEMY: 0 / %d" % [GameState.kills_to_win, GameState.kills_to_win]
 	canvas.add_child(score_label)
 
-	# --- TIMER (Top Center, Score ke neeche) ---
 	timer_label = Label.new()
 	timer_label.set_anchors_preset(Control.PRESET_CENTER_TOP)
 	timer_label.offset_left = -80
@@ -443,7 +627,6 @@ func build_hud_and_menus():
 	timer_label.text = "05:00"
 	canvas.add_child(timer_label)
 
-	# --- HEALTH BAR (Bottom Middle) ---
 	health_bar = ProgressBar.new()
 	health_bar.min_value = 0
 	health_bar.max_value = MAX_HP
@@ -473,7 +656,6 @@ func build_hud_and_menus():
 	health_text.text = "HP: 100 / 100"
 	canvas.add_child(health_text)
 
-	# --- AMMO LABEL (Bottom Center, Health Bar ke upar) ---
 	ammo_label = Label.new()
 	ammo_label.set_anchors_preset(Control.PRESET_CENTER_BOTTOM)
 	ammo_label.offset_left = -140
@@ -506,7 +688,6 @@ func build_hud_and_menus():
 	save_loadout_btn.pressed.connect(finish_loadout_edit)
 	canvas.add_child(save_loadout_btn)
 
-	# --- SETTINGS BUTTON (Top Right Corner) ---
 	var set_btn = Button.new()
 	set_btn.text = "SETTINGS"
 	set_btn.set_anchors_preset(Control.PRESET_TOP_RIGHT)
@@ -524,21 +705,21 @@ func build_hud_and_menus():
 	blur_overlay = create_blur_overlay()
 	canvas.add_child(blur_overlay)
 
-	# --- SETTINGS PANEL (Exact Screen Center - Lobby Glossy Style) ---
 	settings_panel = Panel.new()
 	settings_panel.visible = false
 	settings_panel.set_anchors_preset(Control.PRESET_CENTER)
 	settings_panel.offset_left = -200
 	settings_panel.offset_right = 200
-	settings_panel.offset_top = -305
-	settings_panel.offset_bottom = 305
+	settings_panel.offset_top = -315
+	settings_panel.offset_bottom = 315
+	settings_panel.mouse_filter = Control.MOUSE_FILTER_STOP
 	GameState.apply_settings_panel_style(settings_panel)
 	canvas.add_child(settings_panel)
 
 	var gfx_names = ["LOW", "MEDIUM", "HIGH"]
 	var gfx_btn = Button.new()
 	gfx_btn.text = "GRAPHICS: " + gfx_names[GameState.graphics_quality]
-	gfx_btn.position = Vector2(40, 18)
+	gfx_btn.position = Vector2(40, 16)
 	gfx_btn.size = Vector2(320, 40)
 	GameState.apply_glossy_button_style(gfx_btn, blue_main, blue_border, 12, 18)
 	gfx_btn.pressed.connect(func():
@@ -551,17 +732,12 @@ func build_hud_and_menus():
 	settings_panel.add_child(gfx_btn)
 
 	var vol_lbl = Label.new()
-	vol_lbl.position = Vector2(40, 66)
+	vol_lbl.position = Vector2(40, 62)
+	vol_lbl.size = Vector2(320, 24)
 	vol_lbl.text = "INGAME SOUND: %d%%" % int(GameState.master_volume * 100)
 	settings_panel.add_child(vol_lbl)
 
-	var vol_slider = HSlider.new()
-	vol_slider.min_value = 0.0
-	vol_slider.max_value = 1.0
-	vol_slider.step = 0.05
-	vol_slider.value = GameState.master_volume
-	vol_slider.position = Vector2(40, 92)
-	vol_slider.size = Vector2(320, 22)
+	var vol_slider = _make_mobile_slider(0.0, 1.0, 0.05, GameState.master_volume, Vector2(40, 86), 320.0)
 	vol_slider.value_changed.connect(func(v):
 		apply_master_volume(v)
 		GameState.save_settings()
@@ -570,17 +746,12 @@ func build_hud_and_menus():
 	settings_panel.add_child(vol_slider)
 
 	var mus_lbl = Label.new()
-	mus_lbl.position = Vector2(40, 122)
+	mus_lbl.position = Vector2(40, 126)
+	mus_lbl.size = Vector2(320, 24)
 	mus_lbl.text = "MUSIC VOLUME: %d%%" % int(MusicManager.music_volume * 100)
 	settings_panel.add_child(mus_lbl)
 
-	var mus_slider = HSlider.new()
-	mus_slider.min_value = 0.0
-	mus_slider.max_value = 1.0
-	mus_slider.step = 0.05
-	mus_slider.value = MusicManager.music_volume
-	mus_slider.position = Vector2(40, 148)
-	mus_slider.size = Vector2(320, 22)
+	var mus_slider = _make_mobile_slider(0.0, 1.0, 0.05, MusicManager.music_volume, Vector2(40, 150), 320.0)
 	mus_slider.value_changed.connect(func(v):
 		MusicManager.set_music_volume(v)
 		mus_lbl.text = "MUSIC VOLUME: %d%%" % int(v * 100)
@@ -589,11 +760,12 @@ func build_hud_and_menus():
 
 	gyro_btn = Button.new()
 	gyro_btn.text = "GYROSCOPE: ON" if gyro_enabled else "GYROSCOPE: OFF"
-	gyro_btn.position = Vector2(40, 180)
+	gyro_btn.position = Vector2(40, 192)
 	gyro_btn.size = Vector2(320, 40)
 	GameState.apply_glossy_button_style(gyro_btn, blue_main, blue_border, 12, 18)
 	gyro_btn.pressed.connect(func():
 		gyro_enabled = not gyro_enabled
+		_has_gravity_baseline = false
 		gyro_btn.text = "GYROSCOPE: ON" if gyro_enabled else "GYROSCOPE: OFF"
 		gyro_sens_lbl.visible = gyro_enabled
 		gyro_sens_slider.visible = gyro_enabled
@@ -601,18 +773,13 @@ func build_hud_and_menus():
 	settings_panel.add_child(gyro_btn)
 
 	gyro_sens_lbl = Label.new()
-	gyro_sens_lbl.position = Vector2(40, 228)
+	gyro_sens_lbl.position = Vector2(40, 238)
+	gyro_sens_lbl.size = Vector2(320, 24)
 	gyro_sens_lbl.text = "GYRO SENSITIVITY: %.1f" % gyro_sensitivity
 	gyro_sens_lbl.visible = gyro_enabled
 	settings_panel.add_child(gyro_sens_lbl)
 
-	gyro_sens_slider = HSlider.new()
-	gyro_sens_slider.min_value = 0.2
-	gyro_sens_slider.max_value = 4.0
-	gyro_sens_slider.step = 0.1
-	gyro_sens_slider.value = gyro_sensitivity
-	gyro_sens_slider.position = Vector2(40, 254)
-	gyro_sens_slider.size = Vector2(320, 22)
+	gyro_sens_slider = _make_mobile_slider(0.2, 4.0, 0.1, gyro_sensitivity, Vector2(40, 262), 320.0)
 	gyro_sens_slider.visible = gyro_enabled
 	gyro_sens_slider.value_changed.connect(func(v):
 		gyro_sensitivity = v
@@ -622,7 +789,7 @@ func build_hud_and_menus():
 
 	var loadout_btn = Button.new()
 	loadout_btn.text = "EDIT LOADOUT (MOVE BUTTONS)"
-	loadout_btn.position = Vector2(40, 292)
+	loadout_btn.position = Vector2(40, 308)
 	loadout_btn.size = Vector2(320, 42)
 	GameState.apply_glossy_button_style(loadout_btn, blue_main, blue_border, 12, 16)
 	loadout_btn.pressed.connect(func():
@@ -635,7 +802,7 @@ func build_hud_and_menus():
 
 	var inv_btn = Button.new()
 	inv_btn.text = "INVITE CODE: " + GameState.team_code
-	inv_btn.position = Vector2(40, 344)
+	inv_btn.position = Vector2(40, 358)
 	inv_btn.size = Vector2(320, 40)
 	GameState.apply_glossy_button_style(inv_btn, blue_main, blue_border, 12, 16)
 	inv_btn.pressed.connect(func(): inv_btn.text = "IP: " + GameState.get_local_ip())
@@ -643,7 +810,7 @@ func build_hud_and_menus():
 
 	var leave_btn = Button.new()
 	leave_btn.text = "LEAVE TO LOBBY"
-	leave_btn.position = Vector2(40, 394)
+	leave_btn.position = Vector2(40, 406)
 	leave_btn.size = Vector2(320, 40)
 	GameState.apply_glossy_button_style(leave_btn, red_main, red_border, 12, 18)
 	leave_btn.pressed.connect(go_back_to_lobby)
@@ -651,7 +818,7 @@ func build_hud_and_menus():
 
 	var close_btn = Button.new()
 	close_btn.text = "RESUME"
-	close_btn.position = Vector2(120, 545)
+	close_btn.position = Vector2(120, 560)
 	close_btn.size = Vector2(160, 42)
 	GameState.apply_glossy_button_style(close_btn, green_main, green_border, 12, 18)
 	close_btn.pressed.connect(func():
@@ -665,7 +832,6 @@ func build_hud_and_menus():
 	fade_overlay.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	canvas.add_child(fade_overlay)
 
-	# --- WINNER PANEL (Exact Screen Center - Lobby Glossy Style) ---
 	winner_panel = Panel.new()
 	winner_panel.visible = false
 	winner_panel.set_anchors_preset(Control.PRESET_CENTER)
@@ -734,6 +900,12 @@ func set_player_invisible(state: bool):
 		col.disabled = state
 	if multiplayer.has_multiplayer_peer() and multiplayer.get_peers().size() > 0:
 		rpc("sync_player_visibility", multiplayer.get_unique_id(), not state)
+	elif GameState.has_method("is_ws_open") and GameState.is_ws_open():
+		GameState.send_ws_relay(0, {
+			"kind": "vis",
+			"id": _get_local_sync_id(),
+			"visible": not state
+		})
 
 func start_self_respawn_sequence():
 	is_dead = true
@@ -884,6 +1056,30 @@ func update_reload_animation(delta):
 		if ammo_label:
 			ammo_label.text = "AMMO: %d / %d" % [ammo, MAX_AMMO]
 
+func _apply_mobile_gyro(delta: float):
+	if not gyro_enabled or not camera:
+		return
+	var gyro: Vector3 = Input.get_gyroscope()
+	if gyro.length() > 0.004:
+		rotate_y(-gyro.y * gyro_sensitivity * delta)
+		camera.rotate_x(-gyro.x * gyro_sensitivity * delta)
+		camera.rotation.x = clamp(camera.rotation.x, deg_to_rad(-80), deg_to_rad(80))
+		return
+
+	var grav: Vector3 = Input.get_gravity()
+	if grav.length() > 0.1:
+		var gdir := grav.normalized()
+		if not _has_gravity_baseline:
+			_last_gravity_dir = gdir
+			_has_gravity_baseline = true
+			return
+		var gdelta := gdir - _last_gravity_dir
+		_last_gravity_dir = _last_gravity_dir.lerp(gdir, 14.0 * delta)
+		if gdelta.length() > 0.003:
+			rotate_y(-gdelta.x * gyro_sensitivity * 2.2)
+			camera.rotate_x(-gdelta.y * gyro_sensitivity * 2.2)
+			camera.rotation.x = clamp(camera.rotation.x, deg_to_rad(-80), deg_to_rad(80))
+
 func _physics_process(delta):
 	if heart_pickup:
 		heart_time += delta
@@ -936,12 +1132,8 @@ func _physics_process(delta):
 
 	move_and_slide()
 
-	if gyro_enabled and OS.has_feature("mobile") and camera:
-		var gyro: Vector3 = Input.get_gyroscope()
-		if gyro.length() > 0.02:
-			rotate_y(gyro.y * gyro_sensitivity * delta)
-			camera.rotate_x(gyro.x * gyro_sensitivity * delta)
-			camera.rotation.x = clamp(camera.rotation.x, deg_to_rad(-80), deg_to_rad(80))
+	if gyro_enabled:
+		_apply_mobile_gyro(delta)
 
 	var is_moving = Vector2(velocity.x, velocity.z).length() > 0.2 and is_on_floor()
 	if sfx_walk and sfx_walk.stream:
@@ -961,11 +1153,30 @@ func _physics_process(delta):
 
 	update_reload_animation(delta)
 
-	if multiplayer.has_multiplayer_peer() and multiplayer.get_peers().size() > 0:
-		net_sync_timer -= delta
-		if net_sync_timer <= 0.0:
-			net_sync_timer = 0.05
-			rpc("sync_player_transform", multiplayer.get_unique_id(), global_position, rotation.y, is_moving)
+	var ws_open := GameState.has_method("is_ws_open") and GameState.is_ws_open()
+	if ws_open and remote_players.is_empty():
+		_ws_announce_timer -= delta
+		if _ws_announce_timer <= 0.0:
+			_ws_announce_timer = 1.0
+			_announce_ws_presence()
+
+	net_sync_timer -= delta
+	if net_sync_timer <= 0.0:
+		net_sync_timer = 0.05
+		var lid := _get_local_sync_id()
+		if multiplayer.has_multiplayer_peer() and multiplayer.get_peers().size() > 0:
+			rpc("sync_player_transform", lid, global_position, rotation.y, is_moving)
+		elif ws_open:
+			GameState.send_ws_relay(0, {
+				"kind": "transform",
+				"id": lid,
+				"name": GameState.player_name,
+				"x": global_position.x,
+				"y": global_position.y,
+				"z": global_position.z,
+				"rot_y": rotation.y,
+				"moving": is_moving
+			})
 
 func shoot():
 	if ammo <= 0 or is_reloading or match_ended or is_dead:
@@ -975,49 +1186,83 @@ func shoot():
 		ammo_label.text = "AMMO: %d / %d" % [ammo, MAX_AMMO]
 	if sfx_fire and sfx_fire.stream:
 		sfx_fire.play()
+	if fps_gun_holder:
+		fps_gun_holder.position.z += 0.08
+		fps_gun_holder.rotation.x -= 0.06
 
-	var from_pos: Vector3 = camera.global_position if camera else global_position + Vector3(0, 0.65, 0)
-	var to_pos: Vector3 = from_pos + (-camera.global_transform.basis.z * 80.0 if camera else -global_transform.basis.z * 80.0)
+	var start_pos: Vector3 = fps_gun_holder.global_position if fps_gun_holder else global_position
+	var end_pos: Vector3 = start_pos + (-camera.global_transform.basis.z * 80.0 if camera else -global_transform.basis.z * 80.0)
 
 	if aim_ray:
 		aim_ray.force_raycast_update()
-		if aim_ray.is_colliding():
-			to_pos = aim_ray.get_collision_point()
-			var hit = aim_ray.get_collider()
-			if hit and hit.has_method("take_damage"):
-				hit.take_damage(25)
+		end_pos = aim_ray.global_transform * aim_ray.target_position
 
-	spawn_bullet_tracer(from_pos, to_pos)
+		if aim_ray.is_colliding():
+			end_pos = aim_ray.get_collision_point()
+			var hit_obj = aim_ray.get_collider()
+			if hit_obj and hit_obj.name == "HeadHitbox":
+				var bot = hit_obj.get_meta("bot_ref")
+				if bot and bot.take_damage(100):
+					register_kill()
+			elif hit_obj and hit_obj.name == "BodyHitbox":
+				var bot = hit_obj.get_meta("bot_ref")
+				if bot and bot.take_damage(50):
+					register_kill()
+			elif hit_obj and hit_obj.name == "EnemyBot":
+				if hit_obj.has_method("take_damage") and hit_obj.take_damage(50):
+					register_kill()
+			elif hit_obj and hit_obj.name == "RemoteHeadHitbox":
+				var target_id = int(hit_obj.get_meta("peer_id"))
+				_apply_remote_hit(target_id, 100)
+			elif hit_obj and hit_obj.name == "RemoteBodyHitbox":
+				var target_id = int(hit_obj.get_meta("peer_id"))
+				_apply_remote_hit(target_id, 50)
+			elif hit_obj and hit_obj.has_method("take_damage"):
+				hit_obj.take_damage(1)
+
+	spawn_bullet_tracer(start_pos, end_pos)
 	if multiplayer.has_multiplayer_peer() and multiplayer.get_peers().size() > 0:
-		rpc("sync_bullet_tracer", from_pos, to_pos)
+		rpc("sync_bullet_tracer", start_pos, end_pos)
+	elif GameState.has_method("is_ws_open") and GameState.is_ws_open():
+		GameState.send_ws_relay(0, {
+			"kind": "tracer",
+			"id": _get_local_sync_id(),
+			"fx": start_pos.x, "fy": start_pos.y, "fz": start_pos.z,
+			"tx": end_pos.x, "ty": end_pos.y, "tz": end_pos.z
+		})
 
 func spawn_bullet_tracer(from_pos: Vector3, to_pos: Vector3):
 	var parent_node = get_parent()
 	if not parent_node:
 		return
-	var dist := from_pos.distance_to(to_pos)
-	if dist < 0.2:
+	var dist = from_pos.distance_to(to_pos)
+	if dist < 0.05:
 		return
-	var tracer := MeshInstance3D.new()
-	var cyl := CylinderMesh.new()
-	cyl.top_radius = 0.015
-	cyl.bottom_radius = 0.015
-	cyl.height = dist
-	var mat := StandardMaterial3D.new()
-	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	mat.albedo_color = Color(1.0, 0.85, 0.25)
-	cyl.material = mat
-	tracer.mesh = cyl
-	tracer.position = (from_pos + to_pos) * 0.5
-	tracer.look_at(to_pos, Vector3.UP)
-	tracer.rotate_object_local(Vector3.RIGHT, PI * 0.5)
+	var tracer = CSGBox3D.new()
+	tracer.size = Vector3(0.05, 0.05, dist)
+	var mat = StandardMaterial3D.new()
+	mat.albedo_color = Color(1.0, 0.85, 0.2)
+	mat.emission_enabled = true
+	mat.emission = Color(1.0, 0.75, 0.1)
+	mat.emission_energy_multiplier = 3.0
+	tracer.material = mat
 	parent_node.add_child(tracer)
-	get_tree().create_timer(0.06).timeout.connect(func():
+	tracer.global_position = (from_pos + to_pos) / 2.0
+	tracer.look_at(to_pos, Vector3.UP)
+	get_tree().create_timer(0.07).timeout.connect(func():
 		if is_instance_valid(tracer):
 			tracer.queue_free()
 	)
 
-# --- MULTIPLAYER RPCs ---
+func register_kill():
+	GameState.my_kills += 1
+	player_hp = MAX_HP
+	update_health_ui()
+	if sfx_yee and sfx_yee.stream:
+		sfx_yee.play()
+	show_kill_feed(GameState.player_name, "EnemyBot")
+	update_score_and_check_end()
+
 @rpc("any_peer", "unreliable")
 func sync_player_transform(id: int, pos: Vector3, rot_y: float, moving: bool):
 	if remote_players.has(id):
